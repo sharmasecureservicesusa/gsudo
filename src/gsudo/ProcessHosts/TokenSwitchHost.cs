@@ -12,17 +12,15 @@ namespace gsudo.ProcessHosts
     /// </summary>
     class TokenSwitchHost : IProcessHost
     {
+        public bool SupportsSimultaneousElevations { get; } = true;
+
         public async Task Start(Connection connection, ElevationRequest elevationRequest)
         {
-            if (Settings.SecurityEnforceUacIsolation && !elevationRequest.NewWindow)
-                throw new Exception("TokenSwitch mode not supported when SecurityEnforceUacIsolation is set.");
-
             try
             {
                 TokenSwitcher.ReplaceProcessToken(elevationRequest);
 
                 await connection.ControlStream.WriteAsync(Constants.TOKEN_SUCCESS).ConfigureAwait(false);
-                connection.DisconnectedWaitHandle.WaitOne(); // Wait until client receives the response before closing.
             }
             catch (Exception ex)
             {

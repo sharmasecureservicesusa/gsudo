@@ -19,7 +19,9 @@ namespace gsudo.Rpc
         private readonly DateTime _allowedExeTimeStamp;
         private readonly long _allowedExeLength;
         private readonly CancellationTokenSource _cancellationTokenSource = new CancellationTokenSource();
+#if !DEBUG
         private FileStream _exeLock;
+#endif
 
         public event EventHandler<Connection> ConnectionAccepted;
         public event EventHandler<Connection> ConnectionClosed;
@@ -55,11 +57,21 @@ namespace gsudo.Rpc
         {
             var ps = new PipeSecurity();
 
+            // _allowedSid is the input argument saying who invoked this elevated instance.
+            // Needs access to connect to this pipe.
             ps.AddAccessRule(new PipeAccessRule(
                 new SecurityIdentifier(_allowedSid),
+                PipeAccessRights.ReadWrite,
+                AccessControlType.Allow));
+
+            // WindowsIdentity.GetCurrent().User is our current elevated user.
+            // For UAC in admin-approval mode, it is the same as _allowedSid
+            // But when entering credentials (on the UAC Popup), it is not.
+            ps.AddAccessRule(new PipeAccessRule(
+                WindowsIdentity.GetCurrent().User,
                 PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance,
                 AccessControlType.Allow));
-            
+
             var networkSid = new SecurityIdentifier("S-1-5-2");
             // deny remote connections.
             ps.AddAccessRule(new PipeAccessRule(
@@ -67,21 +79,32 @@ namespace gsudo.Rpc
                 PipeAccessRights.FullControl, 
                 System.Security.AccessControl.AccessControlType.Deny));
 
-            var pipeName = NamedPipeNameFactory.GetPipeName(_allowedSid, _allowedPid);
+            bool isHighIntegrity = SecurityHelper.IsHighIntegrity();
+
+            var pipeName = NamedPipeNameFactory.GetPipeName(_allowedSid, _allowedPid, InputArguments.UserSid, isHighIntegrity);
             Logger.Instance.Log($"Listening on named pipe {pipeName}.", LogLevel.Debug);
 
             Logger.Instance.Log($"Access allowed only for ProcessID {_allowedPid} and children", LogLevel.Debug);
 
-            _ = Task.Factory.StartNew(CancelIfAllowedProcessEnds, _cancellationTokenSource.Token,
-                TaskCreationOptions.LongRunning, TaskScheduler.Current);
+            if (_allowedPid>0)
+                _ = Task.Factory.StartNew(CancelIfAllowedProcessEnds, _cancellationTokenSource.Token,
+                    TaskCreationOptions.LongRunning, TaskScheduler.Current);
 
             do
             {
-                using (NamedPipeServerStream dataPipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, MAX_SERVER_INSTANCES,
-                    PipeTransmissionMode.Message, PipeOptions.Asynchronous, Settings.BufferSize, Settings.BufferSize, ps))
+#if NETFRAMEWORK
+                using (NamedPipeServerStream dataPipe = new NamedPipeServerStream(
+#else
+                using (var dataPipe = System.IO.Pipes.NamedPipeServerStreamAcl.Create(
+#endif
+                    pipeName, PipeDirection.InOut, MAX_SERVER_INSTANCES, PipeTransmissionMode.Message, PipeOptions.Asynchronous, Settings.BufferSize, Settings.BufferSize, ps))
                 {
-                    using (NamedPipeServerStream controlPipe = new NamedPipeServerStream(pipeName + "_control", PipeDirection.InOut, MAX_SERVER_INSTANCES,
-                        PipeTransmissionMode.Message, PipeOptions.Asynchronous, Settings.BufferSize, Settings.BufferSize, ps))
+#if NETFRAMEWORK
+                    using (var controlPipe = new NamedPipeServerStream(
+#else
+                    using (var controlPipe = System.IO.Pipes.NamedPipeServerStreamAcl.Create(
+#endif
+                        pipeName + "_control", PipeDirection.InOut, MAX_SERVER_INSTANCES, PipeTransmissionMode.Message, PipeOptions.Asynchronous, Settings.BufferSize, Settings.BufferSize, ps))
                     {
                         Logger.Instance.Log("NamedPipeServer listening.", LogLevel.Debug);
                         Task.WaitAll(
@@ -95,7 +118,7 @@ namespace gsudo.Rpc
 
                         if (dataPipe.IsConnected && controlPipe.IsConnected && !_cancellationTokenSource.IsCancellationRequested)
                         {
-                            var connection = new Connection() { ControlStream = controlPipe, DataStream = dataPipe };
+                            var connection = new Connection(controlPipe, dataPipe);
 
                             ConnectionKeepAliveThread.Start(connection);
 
@@ -107,7 +130,7 @@ namespace gsudo.Rpc
                             {
                                 Logger.Instance.Log($"Unauthorized access from PID {clientPid}", LogLevel.Warning);
 
-                                await controlPipe.WriteAsync($"{Constants.TOKEN_ERROR}Unauthorized.{Constants.TOKEN_ERROR}").ConfigureAwait(false);
+                                await controlPipe.WriteAsync($"{Constants.TOKEN_ERROR}Unauthorized. (Different gsudo.exe?) {Constants.TOKEN_ERROR}").ConfigureAwait(false);
                                 await controlPipe.FlushAsync().ConfigureAwait(false);
 
                                 controlPipe.WaitForPipeDrain();
@@ -131,7 +154,6 @@ namespace gsudo.Rpc
                 }
             } while (!_singleUse && !_cancellationTokenSource.IsCancellationRequested);
             Logger.Instance.Log("Listener Closed.", LogLevel.Debug);
-            _exeLock?.Close();
         }
 
         private void CancelIfAllowedProcessEnds()
@@ -151,6 +173,13 @@ namespace gsudo.Rpc
             ProcessModule clientProcessMainModule = null;
 
             clientProcess = Process.GetProcessById(clientPid);
+
+            if (SecurityHelper.GetCurrentIntegrityLevel() <= (int)IntegrityLevel.Medium)
+            {
+                // not much to protect.
+                return true;
+            }
+            
             clientProcessMainModule = clientProcess.MainModule;
 
             if (_allowedExeLength != -1)
@@ -170,7 +199,7 @@ namespace gsudo.Rpc
                         LogLevel.Error);
                     return false;
                 }
-            }
+            }            
 #if !DEBUG
             if (clientProcessMainModule != null) 
             {

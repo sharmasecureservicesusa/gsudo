@@ -5,6 +5,12 @@ using System.IO;
 using gsudo.Rpc;
 using gsudo.ProcessHosts;
 using System.Runtime.Serialization.Formatters.Binary;
+using System.Linq;
+using gsudo.Helpers;
+using gsudo.CredentialsCache;
+#if NETCOREAPP
+using System.Text.Json;
+#endif
 
 namespace gsudo.Commands
 {
@@ -14,10 +20,16 @@ namespace gsudo.Commands
         public string AllowedSid { get; set; }
         public LogLevel? LogLvl { get; set; }
         public TimeSpan CacheDuration { get; set; }
+        public bool SingleUse { get; set; }
 
         Timer ShutdownTimer;
+        private IRpcServer _server;
+        private bool serviceAlreadyReplacedOnce;
+
         void EnableTimer()
         {
+            if (CacheDuration > TimeSpan.FromDays(24)) CacheDuration = TimeSpan.FromDays(24);
+
             if (CacheDuration != TimeSpan.MaxValue) 
                 ShutdownTimer.Change((int)CacheDuration.TotalMilliseconds, Timeout.Infinite);
         }
@@ -28,30 +40,59 @@ namespace gsudo.Commands
         {
             // service mode
             if (LogLvl.HasValue) Settings.LogLevel.Value = LogLvl.Value;
-            
+            if (!SecurityHelper.IsMemberOfLocalAdmins()) InputArguments.IntegrityLevel = IntegrityLevel.Medium;
+
             Console.Title = "gsudo Service";
-            var cacheLifetime = new CredentialsCacheLifetimeManager(AllowedPid);
+
+            Commands.HelpCommand.ShowVersion();
+            Console.WriteLine();
+            if (InputArguments.Debug)
+            {
+                await new StatusCommand().Execute().ConfigureAwait(false);
+                Console.WriteLine();
+            }
+
+            /*
+            if ((InputArguments.TrustedInstaller && !System.Security.Principal.WindowsIdentity.GetCurrent().Claims.Any(c => c.Value == Constants.TI_SID))
+                || (InputArguments.RunAsSystem && !System.Security.Principal.WindowsIdentity.GetCurrent().IsSystem)
+                || (InputArguments.UserName != null && !SecurityHelper.IsAdministrator() && SecurityHelper.IsMemberOfLocalAdmins()) 
+                )*/
+            if (!RunCommand.IsRunningAsDesiredUser(allowHigherIntegrity: true))
+            {
+                Logger.Instance.Log("This service is not running with desired credentials. Starting a new service instance.", LogLevel.Info);
+#if DEBUG
+                await Task.Delay(2000);
+#endif
+                ServiceHelper.StartService(AllowedPid, CacheDuration, AllowedSid, SingleUse);
+                return 0;
+            }
+
+            var cacheLifetime = new CredentialsCache.CredentialsCacheLifetimeManager(AllowedPid);
             Logger.Instance.Log("Service started", LogLevel.Info);
 
-            using (IRpcServer server = CreateServer())
+            if (CacheDuration == TimeSpan.Zero)
+                CacheDuration = TimeSpan.FromSeconds(10);
+
+            using (_server = CreateServer())
             {
                 try
                 {
-                    cacheLifetime.OnCacheClear += server.Close;
-                    ShutdownTimer = new Timer((o) => server.Close(), null, Timeout.Infinite, Timeout.Infinite); // 10 seconds for initial connection or die.
-                    server.ConnectionAccepted += (o, connection) => AcceptConnection(connection).ConfigureAwait(false).GetAwaiter().GetResult();
-                    server.ConnectionClosed += (o, connection) => EnableTimer();
+                    cacheLifetime.OnCacheClear += _server.Close;
+                    ShutdownTimer = new Timer((o) => _server.Close(), null, Timeout.Infinite, Timeout.Infinite); // 10 seconds for initial connection or die.
+                    _server.ConnectionAccepted += (o, connection) => AcceptConnection(connection).ConfigureAwait(false).GetAwaiter().GetResult();
+                    _server.ConnectionClosed += (o, connection) => EnableTimer();
 
                     Logger.Instance.Log($"Service will shutdown if idle for {CacheDuration}", LogLevel.Debug);
                     EnableTimer();
-                    await server.Listen().ConfigureAwait(false);
+                    await _server.Listen().ConfigureAwait(false);
                 }
                 catch (System.OperationCanceledException) { }
                 finally
                 {
-                    cacheLifetime.OnCacheClear -= server.Close;
+                    cacheLifetime.OnCacheClear -= _server.Close;
                 }
             }
+            _server = null;
 
             Logger.Instance.Log("Service stopped", LogLevel.Info);
             return 0;
@@ -67,12 +108,21 @@ namespace gsudo.Commands
                 if (request.KillCache) throw new OperationCanceledException();
 
                 IProcessHost applicationHost = CreateProcessHost(request);
+                bool replaceService = !applicationHost.SupportsSimultaneousElevations && Settings.CacheMode.Value == CacheMode.Auto && !SingleUse;
 
-                if (!string.IsNullOrEmpty(request.Prompt))
-                    Environment.SetEnvironmentVariable("PROMPT",
-                        Environment.ExpandEnvironmentVariables(request.Prompt));
+                // This can create too many gsudo service instances when in attached mode.
+                // TODO: Maybe we can only do this if... ¿our parent PID is not gsudo?
+                if (replaceService & !serviceAlreadyReplacedOnce)
+                {
+                    serviceAlreadyReplacedOnce = true;
+                    ServiceHelper.StartService(AllowedPid, CacheDuration, AllowedSid, SingleUse);
+                }
 
+                ConsoleHelper.SetPrompt(request);
                 await applicationHost.Start(connection, request).ConfigureAwait(false);
+
+                //if (replaceService)
+                //    _server.Close();
             }
             catch (OperationCanceledException)
             {
@@ -102,7 +152,8 @@ namespace gsudo.Commands
         private IRpcServer CreateServer()
         {
             // No credentials cache when CacheDuration = 0
-            bool singleUse = Settings.CacheDuration.Value.TotalSeconds < 1;
+
+            bool singleUse = SingleUse || Settings.CacheMode.Value == CredentialsCache.CacheMode.Disabled;
             return new NamedPipeServer(AllowedPid, AllowedSid, singleUse);
         }
 
@@ -119,9 +170,11 @@ namespace gsudo.Commands
             
             Logger.Instance.Log($"ElevationRequest length {dataSizeInt}", LogLevel.Debug);
 
-            return (ElevationRequest) new BinaryFormatter()
-            .Deserialize(new MemoryStream(inBuffer));
-            
+#if NETFRAMEWORK
+            return (ElevationRequest)new BinaryFormatter().Deserialize(new MemoryStream(inBuffer));
+#else
+            return JsonSerializer.Deserialize(inBuffer, ElevationRequestJsonContext.Default.ElevationRequest);
+#endif
         }
 
         public void Dispose()

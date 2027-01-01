@@ -1,20 +1,19 @@
 ﻿using gsudo.Native;
-using System;
+using gsudo.Tokens;
 using Microsoft.Win32.SafeHandles;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security;
 using static gsudo.Native.ProcessApi;
 using static gsudo.Native.TokensApi;
-using gsudo.Tokens;
 
 namespace gsudo.Helpers
 {
-    //https://csharp.hotexamples.com/examples/CSCreateLowIntegrityProcess/PROCESS_INFORMATION/-/php-process_information-class-examples.html
-
     public static class ProcessFactory
     {
         public static Process StartElevatedDetached(string filename, string arguments, bool hidden)
@@ -33,7 +32,17 @@ namespace gsudo.Helpers
             else
                 process.StartInfo.WindowStyle = ProcessWindowStyle.Normal;
 
-            process.Start();
+            try
+            {
+                process.Start();
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 1223)
+                    throw new ApplicationException("The operation was canceled by the user.");
+
+                throw;
+            }
             return process;
         }
 
@@ -49,20 +58,33 @@ namespace gsudo.Helpers
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 RedirectStandardInput = true,
+                StandardOutputEncoding = Settings.Encoding,
+                StandardErrorEncoding = Settings.Encoding,
             };
             process.Start();
             return process;
         }
 
-        public static Process StartAttached(string filename, string arguments)
+        public static Process StartAttached(string filename, string arguments, bool disableInput = false)
         {
+            Logger.Instance.Log($"Process Start: {filename} {arguments}", LogLevel.Debug);
             var process = new Process();
             process.StartInfo = new ProcessStartInfo(filename)
             {
                 Arguments = arguments,
                 UseShellExecute = false,
             };
+
+            if (disableInput)
+            {
+                process.StartInfo.RedirectStandardInput = true;
+            }
+
             process.Start();
+
+            if (disableInput)
+                process.StandardInput.Close();
+                
             return process;
         }
 
@@ -97,6 +119,34 @@ namespace gsudo.Helpers
             return process;
         }
 
+        public static Process StartWithCredentials(string filename, string arguments, string user, SecureString password)
+        {
+            Logger.Instance.Log($"Starting process as {user}: {filename} {arguments}", LogLevel.Debug);
+            var usr = InputArguments.UserName.Split('\\');
+
+            try
+            {
+                return Process.Start(new ProcessStartInfo()
+                {
+                    UserName = usr[1],
+                    Domain = usr[0],
+                    Password = password,
+                    Arguments = arguments,
+                    FileName = filename,
+                    LoadUserProfile = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = !InputArguments.Debug,
+                });
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == 1326)
+                    throw new ApplicationException("The user name or password is incorrect.");
+
+                throw;
+            }
+        }
+
         public static bool IsWindowsApp(string exe)
         {
             var path = FindExecutableInPath(ArgumentsHelper.UnQuote(exe));
@@ -104,11 +154,10 @@ namespace gsudo.Helpers
             const int SHGFI_EXETYPE = 0x000002000;
             var fileInfo = Native.FileApi.SHGetFileInfo(path, 0, ref shinfo, (uint)Marshal.SizeOf(shinfo), SHGFI_EXETYPE);
             var retval = (fileInfo.ToInt64() & 0xFFFF0000) > 0;
-            Logger.Instance.Log($"IsWindowsApp(\"{exe}\") = {retval} (\"{path}\")", LogLevel.Debug);
             return retval;
         }
 
-        public static string FindExecutableInPath(string input)
+        public static string FindExecutableInPath(string input, string searchPath = null)
         {
             input = Environment.ExpandEnvironmentVariables(input);
 
@@ -127,7 +176,11 @@ namespace gsudo.Helpers
 
                 var possibleNames = new List<string>();
 
-                possibleNames.Add(inputFileName);
+                if (validExtensions.Contains(Path.GetExtension(inputFileName), StringComparer.OrdinalIgnoreCase))
+                {
+                    possibleNames.Add(inputFileName);
+                }
+
                 possibleNames.AddRange(validExtensions.Select((ext) => inputFileName + ext));
 
                 var pathsToSearch = new List<string>();
@@ -139,7 +192,7 @@ namespace gsudo.Helpers
                 else
                 {
                     pathsToSearch.Add(Environment.CurrentDirectory);
-                    pathsToSearch.AddRange((Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'));
+                    pathsToSearch.AddRange((searchPath ?? Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'));
                 }
 
                 foreach (string pathCandidate in pathsToSearch)
@@ -167,8 +220,77 @@ namespace gsudo.Helpers
             {
                 using (var token = tm.GetToken())
                 {
-                    return CreateProcessWithToken(token.DangerousGetHandle() , appToRun, args, startupFolder, hidden);
+                    return CreateProcessWithToken(token.DangerousGetHandle(), appToRun, args, startupFolder, hidden);
                 }
+            }
+        }
+
+        /// <summary>
+        /// Starts a process with the TrustedInstaller token.
+        /// Must be called from a SYSTEM-level process (which has SeAssignPrimaryTokenPrivilege).
+        /// Starts the TrustedInstaller service if it is not already running.
+        /// </summary>
+        public static SafeProcessHandle StartAsTrustedInstaller(string appToRun, string args, string startupFolder, bool hidden)
+        {
+            Logger.Instance.Log($"{nameof(StartAsTrustedInstaller)}: {appToRun} {args}", LogLevel.Debug);
+
+            const int TIProcessWaitTimeoutMs = 10000;
+            const int TIProcessPollIntervalMs = 500;
+
+            EnsureTrustedInstallerServiceIsRunning();
+
+            // Wait for TrustedInstaller.exe process to appear (up to TIProcessWaitTimeoutMs)
+            Process tiProcess = null;
+            int remaining = TIProcessWaitTimeoutMs;
+            while (remaining > 0)
+            {
+                tiProcess = Process.GetProcesses()
+                    .FirstOrDefault(p => p.ProcessName.Equals("TrustedInstaller", StringComparison.OrdinalIgnoreCase));
+                if (tiProcess != null) break;
+                System.Threading.Thread.Sleep(TIProcessPollIntervalMs);
+                remaining -= TIProcessPollIntervalMs;
+            }
+
+            if (tiProcess == null)
+                throw new InvalidOperationException("TrustedInstaller process not found after attempting to start the service.");
+
+            using (tiProcess)
+            using (var tm = TokenProvider.CreateFromProcessToken(tiProcess.Id))
+            {
+                using (var token = tm.GetToken())
+                {
+                    return CreateProcessWithToken(token.DangerousGetHandle(), appToRun, args, startupFolder, hidden);
+                }
+            }
+        }
+
+        private static void EnsureTrustedInstallerServiceIsRunning()
+        {
+            const int ServiceStartTimeoutMs = 10000;
+            try
+            {
+                bool isAlreadyRunning = Process.GetProcesses()
+                    .Any(p => p.ProcessName.Equals("TrustedInstaller", StringComparison.OrdinalIgnoreCase));
+
+                if (isAlreadyRunning)
+                {
+                    Logger.Instance.Log("TrustedInstaller service is already running.", LogLevel.Debug);
+                    return;
+                }
+
+                Logger.Instance.Log("Starting TrustedInstaller service.", LogLevel.Debug);
+                using (var sc = StartRedirected("sc", "start TrustedInstaller", null))
+                {
+                    bool exited = sc.WaitForExit(ServiceStartTimeoutMs);
+                    if (exited)
+                        Logger.Instance.Log($"sc start TrustedInstaller exited with code {sc.ExitCode}.", LogLevel.Debug);
+                    else
+                        Logger.Instance.Log("sc start TrustedInstaller timed out.", LogLevel.Debug);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Instance.Log($"Could not start TrustedInstaller service: {ex.Message}", LogLevel.Debug);
             }
         }
 
@@ -179,7 +301,7 @@ namespace gsudo.Helpers
         {
             // must return a process Handle because we cant create a Process() from a handle and get the exit code. 
             Logger.Instance.Log($"{nameof(StartAttachedWithIntegrity)}: {appToRun} {args}", LogLevel.Debug);
-            int currentIntegrity = ProcessHelper.GetCurrentIntegrityLevel();
+            int currentIntegrity = SecurityHelper.GetCurrentIntegrityLevel();
             SafeTokenHandle newToken;
 
             if ((int)integrityLevel == currentIntegrity)
@@ -187,7 +309,7 @@ namespace gsudo.Helpers
                 return new SafeProcessHandle(StartAttached(appToRun, args).Handle, true);
             }
 
-            if (integrityLevel >= IntegrityLevel.Medium ) // Unelevation request.
+            if (integrityLevel >= IntegrityLevel.Medium) // Unelevation request.
             {
                 try
                 {
@@ -222,7 +344,7 @@ namespace gsudo.Helpers
             }
             else
             {
-                // Lower integrity
+                // Integrity < Medium
                 var tf = TokenProvider.CreateFromSaferApi(integrityLevel.ToSaferLevel())
                     .SetIntegrity(integrityLevel);
 
@@ -260,12 +382,11 @@ namespace gsudo.Helpers
             CloseHandle(pi.hThread);
             return new SafeProcessHandle(pi.hProcess, true);
         }
-        
+
         private static SafeProcessHandle CreateProcessWithToken(IntPtr newToken, string appToRun, string args, string startupFolder, bool hidden)
         {
             var STARTF_USESHOWWINDOW = 0x00000001;
             var STARTF_USESTDHANDLES = 0x00000100;
-            const uint DETACHED_PROCESS = 0x00000008;
 
             var startupInfo = new STARTUPINFO()
             {
@@ -283,35 +404,124 @@ namespace gsudo.Helpers
             }
 
             PROCESS_INFORMATION processInformation;
-            if (!CreateProcessWithTokenW(newToken, 0, null, $"{appToRun} {args}",(UInt32) 0, IntPtr.Zero, startupFolder, ref startupInfo, out processInformation))
+            if (!CreateProcessWithTokenW(newToken, 0, null, $"{appToRun} {args}", (UInt32)0, IntPtr.Zero, startupFolder, ref startupInfo, out processInformation))
             {
                 throw new Win32Exception();
             }
             return new SafeProcessHandle(processInformation.hProcess, true);
         }
 
-        internal static SafeProcessHandle CreateProcessAsUserWithFlags(string lpApplicationName, string args, ProcessApi.CreateProcessFlags dwCreationFlags, out PROCESS_INFORMATION pInfo)
+        internal static void CreateProcessForTokenReplacement(string lpApplicationName, string args, ProcessApi.CreateProcessFlags dwCreationFlags, out SafeProcessHandle processHandle, out SafeHandle threadHandle, out int processId, bool bDisableInput)
         {
+            var currentProcessHandle = ProcessApi.GetCurrentProcess();
+
             var sInfoEx = new ProcessApi.STARTUPINFOEX();
             sInfoEx.StartupInfo.cb = Marshal.SizeOf(sInfoEx);
-            IntPtr lpValue = IntPtr.Zero;
 
             var pSec = new ProcessApi.SECURITY_ATTRIBUTES();
             var tSec = new ProcessApi.SECURITY_ATTRIBUTES();
             pSec.nLength = Marshal.SizeOf(pSec);
             tSec.nLength = Marshal.SizeOf(tSec);
 
+            if (bDisableInput)
+            {
+                dwCreationFlags |= CreateProcessFlags.EXTENDED_STARTUPINFO_PRESENT;
+                var STARTF_USESTDHANDLES = 0x00000100;
+                
+                sInfoEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+
+                uint DUPLICATE_SAME_ACCESS = 0x00000002;
+
+                if (!DuplicateHandle(
+                    currentProcessHandle,   // Source process handle is the current process
+                    ConsoleApi.GetStdHandle(ConsoleApi.STD_INPUT_HANDLE),         // The handle to duplicate
+                    currentProcessHandle,   // Target process handle is also the current process
+                    out var inputHandle,     // The duplicated handle with desired access rights
+                    DUPLICATE_SAME_ACCESS,       // Desired access: PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+                    true,                  // The handle is not inheritable
+                    0))                     // dwOptions: auto close pInfo.hProcess.
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
+                if (!DuplicateHandle(
+                    currentProcessHandle,   // Source process handle is the current process
+                    ConsoleApi.GetStdHandle(ConsoleApi.STD_OUTPUT_HANDLE),         // The handle to duplicate
+                    currentProcessHandle,   // Target process handle is also the current process
+                    out var outputHandle,     // The duplicated handle with desired access rights
+                    DUPLICATE_SAME_ACCESS,       // Desired access: PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+                    true,                  // The handle is not inheritable
+                    0))                     // dwOptions: auto close pInfo.hProcess.
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
+                if (!DuplicateHandle(
+                    currentProcessHandle,   // Source process handle is the current process
+                    ConsoleApi.GetStdHandle(ConsoleApi.STD_ERROR_HANDLE),         // The handle to duplicate
+                    currentProcessHandle,   // Target process handle is also the current process
+                    out var errorHandle,     // The duplicated handle with desired access rights
+                    DUPLICATE_SAME_ACCESS,       // Desired access: PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+                    true,                  // The handle is not inheritable
+                    0))                     // dwOptions: auto close pInfo.hProcess.
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
+                sInfoEx.StartupInfo.hStdInput = IntPtr.Zero;
+                sInfoEx.StartupInfo.hStdOutput = outputHandle;
+                sInfoEx.StartupInfo.hStdError = errorHandle;
+            }
+
+            // Set a more restrictive Security Descriptor:
+            // - This code runs at medium integrity, so we dont have permissions to change the SDACL to High integrity level.
+            // - We will do that in TokenSwitcher.ReplaceProcessToken.
+            string sddl = "D:(D;;GAFAWD;;;S-1-1-0)"; // Deny Generic-All, File-All, and Write-Dac to everyone.
+
+            IntPtr sd_ptr = new IntPtr();
+            UIntPtr sd_size_ptr = new UIntPtr();
+            Native.TokensApi.ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, StringSDRevision: 1, out sd_ptr, out sd_size_ptr);
+
+            pSec.lpSecurityDescriptor = sd_ptr;
+            tSec.lpSecurityDescriptor = sd_ptr;
+
             var command = $"{lpApplicationName} {args}";
-            
-            Logger.Instance.Log($"{nameof(CreateProcessAsUser)}: {lpApplicationName} {args}", LogLevel.Debug);
-            if (!ProcessApi.CreateProcess(null, command, ref pSec, ref tSec, false, dwCreationFlags, IntPtr.Zero, null, ref sInfoEx, out pInfo))
+
+            PROCESS_INFORMATION pInfo;
+            Logger.Instance.Log($"Creating target process: {lpApplicationName} {args}", LogLevel.Debug);
+            if (!ProcessApi.CreateProcess(null, command, ref pSec, ref tSec, true, dwCreationFlags, IntPtr.Zero, null, ref sInfoEx, out pInfo))
             {
                 throw new Win32Exception((int)ConsoleApi.GetLastError());
             }
 
-            return new SafeProcessHandle(pInfo.hProcess, true);
-        }
+            if (!DuplicateHandle(
+                currentProcessHandle,   // Source process handle is the current process
+                pInfo.hProcess,         // The handle to duplicate
+                currentProcessHandle,   // Target process handle is also the current process
+                out var restrictedProcessHandle,     // The duplicated handle with desired access rights
+                0x1000 | 0x00100000 | 0x0001,       // Desired access: PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+                false,                  // The handle is not inheritable
+                1))                     // dwOptions: auto close pInfo.hProcess.
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
 
+            if (!DuplicateHandle(
+                    currentProcessHandle,       // Source process handle is the current process
+                    pInfo.hThread,              // The thread handle to duplicate
+                    currentProcessHandle,       // Target process handle is also the current process
+                    out var restrictedThreadHandle, // The duplicated handle with desired access rights
+                    0x0002,                     // Desired access: THREAD_SUSPEND_RESUME
+                    false,                      // The handle is not inheritable
+                    1))                         // dwOptions: auto close pInfo.hThread.
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            processHandle = new SafeProcessHandle(restrictedProcessHandle, true);
+            threadHandle = new Native.SafeThreadHandle(restrictedThreadHandle);
+
+            processId = pInfo.dwProcessId;
+        }
     }
 }
-

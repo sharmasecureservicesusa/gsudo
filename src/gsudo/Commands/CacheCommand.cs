@@ -1,10 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO.Pipes;
-using System.Net.Sockets;
 using System.Threading.Tasks;
-using gsudo.Enums;
+using gsudo.CredentialsCache;
 using gsudo.Helpers;
 using gsudo.Rpc;
 
@@ -21,13 +19,14 @@ namespace gsudo.Commands
     {
         public CacheCommandAction? Action { get; set; }
         public int? AllowedPid { get; set; }
+        public string AllowedSid { get; set; }
         public TimeSpan? CacheDuration { get; set; }
 
         public async Task<int> Execute()
         {
             if (!AllowedPid.HasValue)
             {
-                AllowedPid = Process.GetCurrentProcess().GetParentProcessExcludingShim().Id;
+                AllowedPid = Process.GetCurrentProcess().GetCacheableRootProcessId();
             }
 
             if (!Action.HasValue || Action == CacheCommandAction.Help)
@@ -58,25 +57,24 @@ namespace gsudo.Commands
                     return 1;
                 }
 
-
-                if (!ProcessHelper.IsAdministrator() && NamedPipeClient.IsServiceAvailable())
+                if (!SecurityHelper.IsAdministrator() && NamedPipeClient.IsServiceAvailable(AllowedPid, AllowedSid))
                 {
                     var commandToRun = new List<string>();
-                    commandToRun.Add(ProcessHelper.GetOwnExeName());
+                    commandToRun.Add($"\"{ProcessHelper.GetOwnExeName()}\"");
                     if (InputArguments.Debug) commandToRun.Add("--debug");
 
                     commandToRun.AddRange(new[]
-                        {"cache", "on", "--pid", AllowedPid.ToString()});
+                        {"--loglevel", Settings.LogLevel.ToString() ,"cache", "on", "--pid", AllowedPid.ToString(), "--duration", Settings.TimeSpanWithInfiniteToString(CacheDuration ?? Settings.CacheDuration)});
 
-                    return await new RunCommand() {CommandToRun = commandToRun}
+                    InputArguments.Wait = true;
+                    InputArguments.Direct = true;
+                    return await new RunCommand(commandToRun)
                         .Execute().ConfigureAwait(false);
                 }
                 else
                 {
-                    if (!RunCommand.StartElevatedService(AllowedPid.Value, CacheDuration))
-                    {
-                        return Constants.GSUDO_ERROR_EXITCODE;
-                    }
+                    ServiceHelper.StartService(AllowedPid.Value, CacheDuration ?? Settings.CacheDuration, AllowedSid);
+
                     if (AllowedPid.Value != 0)
                         Logger.Instance.Log($"Elevation allowed for process Id {AllowedPid.Value} and children.",
                             LogLevel.Info);
@@ -85,6 +83,10 @@ namespace gsudo.Commands
 
                     Logger.Instance.Log("Cache is a security risk. Use `gsudo cache off` (or `-k`) to go back to safety.",
                         LogLevel.Warning);
+
+                    // wait until the cache service becomes available (2 seconds max)
+                    for (int i=0; i<40 && !NamedPipeClient.IsServiceAvailable(AllowedPid, AllowedSid); i++)
+                        await Task.Delay(50).ConfigureAwait(false);
                 }
 
                 return 0;
@@ -115,19 +117,21 @@ An active credentials cache session, is a running elevated instance of gsudo tha
             Console.WriteLine($@"
 Usage:
 ------
-gsudo cache on [-p {{pid}}] [-d {{time}}]  Starts a gsudo cache session.
-  -p | --pid {{pid}}            Specify which process can use the cache. (Use 0 for any, Default=caller pid)
-  -d | --duration {{hh:mm:ss}}  Max time the cache can stay idle before closing. 
-                              Use '-1' to keep open until logoff, or `cache off`, or `-k`.
+gsudo cache {{on | off}} [-p {{pid}}] [-d {{time}}]	Start/stop a gsudo cache session.
+ -p, --pid {{pid}}			Specify which process can use the cache. (Use 0 for any, Default=caller pid)
+ -d, --duration {{hh | hh:mm | hh:mm:ss}}	Sets the maximum idle time for the cache before termination. 
+					Use '-1' to keep open until logoff (or `cache off`, or `-k`).
+					Current idle duration is: {Settings.CacheDuration.GetStringValue()}
 
-gsudo cache off                Stops all cache sessions. (Same as `gsudo -k`)
-gsudo status                   Shows info regarding the user, elevation, and cache status
-gsudo config CacheMode {{mode}}  Change the cache mode. Current Cache Mode is: {Settings.CacheMode.ToString()}
+gsudo -k			Stops all active cache sessions.
+gsudo status			Shows info regarding the user, elevation, and cache status
+gsudo config CacheMode {{mode}}	Change the cache mode. 
 
 Available Cache Modes:
-  * Disabled: Every elevation request shows a UAC popup. 
+  * Disabled: Every elevation shows a UAC popup. 
   * Explicit: (default) Every elevation shows a UAC popup, unless a cache session is started with `gsudo cache on`
-  * Auto: Simil-unix-sudo. The first elevation shows a UAC Popup and starts a cache session automatically.");
+  * Auto: Simil-unix-sudo. The first elevation shows a UAC Popup and starts a cache session automatically.
+Current Cache Mode is: {Settings.CacheMode.ToString()}");
 
             return Task.FromResult(0);
         }

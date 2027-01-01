@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using gsudo.Helpers;
@@ -11,28 +12,35 @@ namespace gsudo.ProcessHosts
     /// Hosts a process that uses Win32 'AttachConsole' Api so its i/o is natively attached to the
     /// client console. 
     /// </summary>
-    [Obsolete("Superseded by TokenSwitch mode")] // TODO: Possible remove in 1.0
+    // This mode is not enabled unless you use --attached.
     class AttachedConsoleHost : IProcessHost
     {
+        public bool SupportsSimultaneousElevations { get; } = false;
+
         public async Task Start(Connection connection, ElevationRequest elevationRequest)
         {
             var exitCode = 0;
 
-            if (Settings.SecurityEnforceUacIsolation)
-                throw new Exception("Attached mode not supported when SecurityEnforceUacIsolation is set.");
-
             try
             {
-                Native.ConsoleApi.SetConsoleCtrlHandler(ConsoleHelper.IgnoreConsoleCancelKeyPress, true);
                 Native.ConsoleApi.FreeConsole();
                 int pid = elevationRequest.ConsoleProcessId;
                 if (Native.ConsoleApi.AttachConsole(pid))
                 {
-                    System.Environment.CurrentDirectory = elevationRequest.StartFolder;
+                    Native.ConsoleApi.SetConsoleCtrlHandler(ConsoleHelper.IgnoreConsoleCancelKeyPress, true);
 
                     try
                     {
-                        var process = Helpers.ProcessFactory.StartAttached(elevationRequest.FileName, elevationRequest.Arguments);
+                        try
+                        {
+                            System.Environment.CurrentDirectory = elevationRequest.StartFolder;
+                        }
+                        catch (UnauthorizedAccessException ex)
+                        {
+                            throw new ApplicationException($"User \"{WindowsIdentity.GetCurrent().Name}\" can not access directory \"{elevationRequest.StartFolder}\"");
+                        }
+
+                        var process = Helpers.ProcessFactory.StartAttached(elevationRequest.FileName, elevationRequest.Arguments, elevationRequest.DisableInput);
 
                         WaitHandle.WaitAny(new WaitHandle[] { process.GetProcessWaitHandle(), connection.DisconnectedWaitHandle });
                         if (process.HasExited)
@@ -40,9 +48,14 @@ namespace gsudo.ProcessHosts
 
                         await Task.Delay(1).ConfigureAwait(false);
                     }
+                    catch (ApplicationException ex)
+                    {
+                        await connection.ControlStream.WriteAsync($"{Constants.TOKEN_ERROR}Server Error: {ex.Message}\r\n{Constants.TOKEN_ERROR}").ConfigureAwait(false);
+                        exitCode = Constants.GSUDO_ERROR_EXITCODE;
+                    }
                     catch (Exception ex)
                     {
-                        await connection.ControlStream.WriteAsync($"{Constants.TOKEN_ERROR}Server Error:{ex.ToString()}\r\n{Constants.TOKEN_ERROR}").ConfigureAwait(false);
+                        await connection.ControlStream.WriteAsync($"{Constants.TOKEN_ERROR}Server Error: {ex.ToString()}\r\n{Constants.TOKEN_ERROR}").ConfigureAwait(false);
                         exitCode = Constants.GSUDO_ERROR_EXITCODE;
                     }
                 }

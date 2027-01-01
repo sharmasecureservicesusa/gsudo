@@ -1,6 +1,7 @@
 ﻿using gsudo.Helpers;
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -13,7 +14,12 @@ namespace gsudo.Commands
 
         public Task<int> Execute()
         {
-            var caller = Process.GetCurrentProcess().GetParentProcessExcludingShim().MainModule.ModuleName;
+            if (ShellHelper.InvokingShell.In (Shell.PowerShell, Shell.PowerShellCore, Shell.PowerShellCore623BuggedGlobalInstall))
+            {
+                throw new ApplicationException($"To use `gsudo !!` from PowerShell, run or add the following line to your PowerShell $PROFILE:\n\n Import-Module 'gsudoModule'");
+            }
+
+            var caller = Process.GetCurrentProcess().GetShellProcess().MainModule.ModuleName;
             var length = (int)NativeMethods.GetConsoleCommandHistoryLength(caller);
 
             if (length == 0)
@@ -51,9 +57,8 @@ namespace gsudo.Commands
 
             Logger.Instance.Log("Command to run: " + commandToElevate, LogLevel.Info);
 
-            return new RunCommand()
-                { CommandToRun = ArgumentsHelper.SplitArgs(commandToElevate) }
-            .Execute();
+            return new RunCommand(commandToRun: ArgumentsHelper.SplitArgs(commandToElevate))
+                .Execute();
         }
 
         class NativeMethods

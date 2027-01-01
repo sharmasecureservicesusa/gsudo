@@ -88,11 +88,10 @@ namespace gsudo.Tokens
         public static TokenProvider CreateFromSaferApi(SaferLevels saferLevel)
         {
             IntPtr hSaferLevel;
-            SafeTokenHandle hToken;
-
             if (!TokensApi.SaferCreateLevel(TokensApi.SaferScopes.User, saferLevel, 1, out hSaferLevel, IntPtr.Zero))
                 throw new Win32Exception();
 
+            SafeTokenHandle hToken;
             try
             {
                 if (!TokensApi.SaferComputeTokenFromLevel(hSaferLevel, IntPtr.Zero, out hToken,
@@ -114,6 +113,13 @@ namespace gsudo.Tokens
             | TOKEN_ADJUST_GROUPS)
         {
             var tm = OpenCurrentProcessToken(access);
+            return tm.Duplicate(MAXIMUM_ALLOWED);
+        }
+
+        public static TokenProvider CreateFromLogin(string user, string password)
+        {
+            throw new NotImplementedException();
+            var tm = new TokenProvider();
             return tm.Duplicate(MAXIMUM_ALLOWED);
         }
 
@@ -200,7 +206,7 @@ namespace gsudo.Tokens
 
         internal static TokenProvider CreateUnelevated(IntegrityLevel level)
         {
-            if (ProcessHelper.IsAdministrator())
+            if (SecurityHelper.IsAdministrator())
             {
                 // Have you impersonated system first?
                 if (!WindowsIdentity.GetCurrent().IsSystem)
@@ -273,24 +279,10 @@ namespace gsudo.Tokens
         /// <param name="newToken"></param>
         public TokenProvider RestrictTokenMaxPrivilege(bool ignoreErrors = false)
         {
-            //            System.Security.Principal.WellKnownSidType.WorldSid;
             uint DISABLE_MAX_PRIVILEGE = 0x1;
             uint LUA_TOKEN = 0x4;
-            uint WRITE_RESTRICTED = 0x8;
             SafeTokenHandle result;
-            /*
-            string adminSid = "S-1-5-32-544";
-            IntPtr pAdminSid;
-            if (!ConvertStringSidToSid(adminSid, out pAdminSid))
-                throw new Win32Exception();
 
-            SID_AND_ATTRIBUTES sa = new SID_AND_ATTRIBUTES();
-            sa.Sid = pAdminSid;
-            sa.Attributes = 0;
-
-            var pSA = Marshal.AllocHGlobal(Marshal.SizeOf<SID_AND_ATTRIBUTES>());
-            Marshal.StructureToPtr(sa, pSA, false);
-            */
             if (!TokensApi.CreateRestrictedToken(
                 Token,
                 LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
@@ -311,7 +303,9 @@ namespace gsudo.Tokens
 
         public TokenProvider Impersonate(Action ActionImpersonated)
         {
-            using (var ctx = System.Security.Principal.WindowsIdentity.Impersonate(GetToken().DangerousGetHandle()))
+            System.Security.Principal.WindowsIdentity.RunImpersonated(new Microsoft.Win32.SafeHandles.SafeAccessTokenHandle(GetToken().DangerousGetHandle()), ActionImpersonated);
+
+/*            using (var ctx = System.Security.Principal.WindowsIdentity.Impersonate(GetToken().DangerousGetHandle()))
             {
                 try
                 {
@@ -323,24 +317,17 @@ namespace gsudo.Tokens
                 }
             }
 
+*/
             return this;
         }
 
         public T Impersonate<T>(Func<T> ActionImpersonated)
 
         {
-            using (var ctx = System.Security.Principal.WindowsIdentity.Impersonate(GetToken().DangerousGetHandle()))
-            {
-                try
-                {
-                    return ActionImpersonated();
-                }
-                finally
-                {
-                    ctx.Undo();
-                }
-            }
-        }
+            T res = default;
+            System.Security.Principal.WindowsIdentity.RunImpersonated(new Microsoft.Win32.SafeHandles.SafeAccessTokenHandle(GetToken().DangerousGetHandle()), () => { res = ActionImpersonated(); });
+            return res;
+         }
 
         public TokenProvider EnablePrivileges(bool throwOnFailure, params Privilege[] priviledgesList)
         {
@@ -359,15 +346,18 @@ namespace gsudo.Tokens
             if (!NativeMethods.LookupPrivilegeValue(null, securityEntity.ToString(), ref locallyUniqueIdentifier))
                 throw new Win32Exception();
 
-            var TOKEN_PRIVILEGES = new NativeMethods.TOKEN_PRIVILEGES();
-            TOKEN_PRIVILEGES.PrivilegeCount = 1;
-            TOKEN_PRIVILEGES.Attributes = NativeMethods.SE_PRIVILEGE_ENABLED;
-            TOKEN_PRIVILEGES.Luid = locallyUniqueIdentifier;
+            var tp = new NativeMethods.TOKEN_PRIVILEGES();
+            tp.PrivilegeCount = 1;
+            tp.Privileges = new NativeMethods.LUID_AND_ATTRIBUTES[1];
+            tp.Privileges[0].Attributes = NativeMethods.SE_PRIVILEGE_ENABLED;
+            tp.Privileges[0].Luid = locallyUniqueIdentifier;
 
-            if (!NativeMethods.AdjustTokenPrivileges(Token.DangerousGetHandle(), false, ref TOKEN_PRIVILEGES, 1024,
-                IntPtr.Zero, IntPtr.Zero))
+            if (!NativeMethods.AdjustTokenPrivileges(Token.DangerousGetHandle(), false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
                 if (throwOnFailure)
                     throw new Win32Exception();
+
+            if (throwOnFailure && ConsoleApi.GetLastError() != 0)
+                    throw new Win32Exception(); //throw new Exception("The token does not have the specified privilege. \n");
 
             return this;
         }

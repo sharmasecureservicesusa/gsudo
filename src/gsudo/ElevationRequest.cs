@@ -20,18 +20,21 @@ namespace gsudo
         public bool KillCache { get; set; }
         public IntegrityLevel IntegrityLevel { get; set; }
 
+        public bool IsInputRedirected { get; set; }
+        public bool DisableInput { get; set; }
+
         [Serializable]
         internal enum ConsoleMode { 
             /// <summary>
-            /// Obsolete, Process started at the service, I/O streamed via named pipes.
+            /// Process started at the service, I/O streamed via named pipes.
             /// </summary>
             Piped,
             /// <summary>
-            /// Obsolete, Experimental, Process started at the service using PseudoConsole, VT100 I/O streamed via named pipes.
+            /// Process started at the service using PseudoConsole, VT100 I/O streamed via named pipes.
             /// </summary>
             VT,
             /// <summary>
-            /// Obsolete, Process started at the service, then attached to the caller console unsing APIs.
+            /// Process started at the service, then attached to the caller console unsing APIs.
             /// </summary>
             Attached,
             /// <summary>
@@ -41,6 +44,7 @@ namespace gsudo
         }
     }
 
+#if NETFRAMEWORK
     class MySerializationBinder : SerializationBinder
     {
         /// <summary>
@@ -66,4 +70,10 @@ namespace gsudo
             typeName = serializedType.FullName;
         }
     }
+#else
+    [System.Text.Json.Serialization.JsonSerializable(typeof(ElevationRequest))]
+    internal partial class ElevationRequestJsonContext : System.Text.Json.Serialization.JsonSerializerContext
+    {
+    }
+#endif
 }

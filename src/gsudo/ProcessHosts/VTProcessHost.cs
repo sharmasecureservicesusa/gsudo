@@ -17,11 +17,13 @@ namespace gsudo.ProcessHosts
     /// Sends all I/O thru the connection using VT protocol.
     /// based on https://github.com/microsoft/terminal/tree/38156311e8f083614fb15ff627dabb2d3bf845b4/samples/ConPTY/MiniTerm/MiniTerm 
     /// </summary>
-    [Obsolete("Experimental. Superseded by TokenSwitch mode")] // TODO: Possible remove in 1.0
+    // This mode is not enabled unless you use --vt.
     class VTProcessHost : IProcessHost
     {
         private Connection _connection;
         private static Encoding PseudoConsoleEncoding = new System.Text.UTF8Encoding(false);
+
+        public bool SupportsSimultaneousElevations { get; } = false;
 
         public async Task Start(Connection connection, ElevationRequest request)
         {
@@ -42,6 +44,9 @@ namespace gsudo.ProcessHosts
                     {
                         using (var process = StartPseudoConsole(command, PseudoConsole.PseudoConsole.PseudoConsoleThreadAttribute, pseudoConsole.Handle, request.StartFolder))
                         {
+                            inputPipe.ReadSide.Close(); //we don't need these
+                            outputPipe.WriteSide.Close();
+
                             runningProcess = System.Diagnostics.Process.GetProcessById(process.ProcessInfo.dwProcessId);
 
                             // copy all pseudoconsole output to stdout
@@ -150,9 +155,9 @@ namespace gsudo.ProcessHosts
 
                         if (InputArguments.Debug)
                             Console.Write(s
-                                .Replace('\a', ' ') //  no bell sounds please
-                                .Replace("\r", "\\r")
-                                .Replace("\n", "\\n")
+                                .ReplaceOrdinal("\a", " ") //  no bell sounds please
+                                .ReplaceOrdinal("\r", "\\r")
+                                .ReplaceOrdinal("\n", "\\n")
                                 );
                     }
                 }
@@ -187,17 +192,6 @@ namespace gsudo.ProcessHosts
             }
         }
 
-        private bool ShouldWait(StreamReader streamReader)
-        {
-            try
-            {
-                return !streamReader.EndOfStream;
-            }
-            catch
-            {
-                return false;
-            }
-        }
         #region PseudoConsole ConPty
         public static PseudoConsole.PseudoConsoleProcess StartPseudoConsole(string command, IntPtr attributes, IntPtr hPC, string startFolder)
         {

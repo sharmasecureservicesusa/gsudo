@@ -1,162 +1,254 @@
 # gsudo - a sudo for Windows
 
 [![Join the chat at https://gitter.im/gsudo/community](https://badges.gitter.im/gsudo/community.svg)](https://gitter.im/gsudo/community?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge)
-[![Build status](https://ci.appveyor.com/api/projects/status/nkd11bifhnqaxay9/branch/master?svg=true)](https://ci.appveyor.com/project/gerardog/gsudo)
+[![CI Build](../../actions/workflows/ci.yml/badge.svg?branch=master)](../../actions/workflows/ci.yml)
+[![Chocolatey Downloads](https://img.shields.io/chocolatey/dt/gsudo?label=Chocolatey%20Downloads)](https://community.chocolatey.org/packages/gsudo)
+[![GitHub Downloads](https://img.shields.io/github/downloads/gerardog/gsudo/total?label=GitHub%20Downloads)](https://github.com/gerardog/gsudo/releases/latest)
 
-**gsudo** is a `sudo` equivalent for Windows, with a similar user-experience as the original *nix sudo.
-It allows to run commands with elevated permissions, or to elevate the current shell, in the current console window or a new one.
+**gsudo** is a `sudo` equivalent for Windows, with a similar user-experience as the original Unix/Linux sudo.
+Allows you to run a command (or re-launch your current shell) with elevated permissions, in the current console window or a new one.
 
-Just prepend `gsudo` (or the `sudo` alias) to your command and it will run elevated. One UAC popup will appear each time. You can see less popups if you enable [gsudo cache](#credentials-cache).
+Just [prepend `gsudo`](#usage) (or the `sudo` alias) to your command and it will run elevated. For PowerShell use this [syntax](#usage-from-powershell--powershell-core): `gsudo { ScriptBlock }`
 
-**Why use `gsudo` instead of `some-other-sudo`?**
+One UAC popup will appear each time. You can see less popups if you enable [gsudo cache](#credentials-cache).
 
-`gsudo` is very easy to install and use, and has more features. Its similarities with Unix/Linux sudo make the experience a breeze.
+It detects your current shell and elevates your command as native shell commands. (Supports `Cmd`, `PowerShell`, `WSL`, `git-bash`, `MinGW`, `Cygwin`, `Yori`, `Take Command`, `BusyBox` & `NuShell`.)
+
+## Table of contents
+
+- [gsudo - a sudo for Windows](#gsudo---a-sudo-for-windows)
+  - [Table of contents](#table-of-contents)
+  - [Demo](#demo)
+  - [Features](#features)
+  - [Installation](#installation)
+  - [Usage](#usage)
+    - [Usage from PowerShell / PowerShell Core](#usage-from-powershell--powershell-core)
+      - [PowerShell Module](#powershell-module)
+    - [Usage from WSL (Windows Subsystem for Linux)](#usage-from-wsl-windows-subsystem-for-linux)
+  - [Configuration](#configuration)
+  - [Credentials Cache](#credentials-cache)
+  - [Known issues](#known-issues)
+  - [FAQ](#faq)
+  - [Please support gsudo! 💵](#please-support-gsudo-)
+
+---
+
+⭐ Extended documentation available at: [<https://gerardog.github.io/gsudo/>](https://gerardog.github.io/gsudo/docs/intro)
+
+## Demo
+
+![gsudo demo](demo.gif)
+
+(with `gsudo config CacheMode auto`)
+
+---
 
 ## Features
 
-- Elevated commands are shown in the current user-level console. No new window. (Unless you specify `-n` which opens a new window.)
-- [Credentials cache](#credentials-cache): `gsudo` can elevate many times showing only one UAC pop-up if the user opt-in to enable the cache.
-- CMD commands: `gsudo md folder` (no need to use the longer form `gsudo cmd.exe /c md folder`)
-- Supports [PowerShell/PowerShell Core commands](#usage-from-powershell--powershell-core).
+- Elevated commands are shown in the current console. No new window (unless you specify `-n`)
+- [Credentials cache](#credentials-cache): `gsudo` can elevate many times showing only one UAC pop-up if the user opts-in to enable the cache.
+- Detects your current shell (Supports [`CMD`](#usage), [`PowerShell`](#usage-from-powershell--powershell-core), [`WSL`](#usage-from-wsl-windows-subsystem-for-linux), `Bash for Windows` (Git-Bash/MinGW/MSYS2/Cygwin), `Yori`, `Take Command` and `NuShell`), and elevates your command correctly.
+
 - Supports being used on scripts:
-  - `gsudo` can be used on scripts that requires to elevate one or more commands. (the UAC popup will appear once). 
-  - Outputs of the elevated commands can be interpreted: E.g. StdOut/StdErr can be piped or captured (`gsudo dir | findstr /c:"bytes free" > FreeSpace.txt`) and exit codes too ('%errorlevel%)). If `gsudo` fails to elevate, the exit code will be 999.
-  - If `gsudo` is invoked (with params) from an already elevated console it will just run the command. So, you don't have to worry if you run `gsudo` or a script that uses `gsudo` from an already elevated console. It also works. (The UAC popup will not appear)
+  - Outputs StdOut/StdErr can be piped or captured (e.g. `gsudo dir | findstr /c:"bytes free" > FreeSpace.txt`) and exit codes too (`%errorlevel%`). If `gsudo` fails to elevate, the exit code will be 999.
+  - If `gsudo` is invoked from an already elevated console, it will just run the command (it won't fail). So, you don't have to worry if you run `gsudo` or a script that uses `gsudo` from an already elevated console. (The UAC popup will not appear, as no elevation is required)
+
+- `gsudo !!` elevates the last executed command. Works on CMD, Git-Bash, MinGW, Cygwin (and PowerShell with [gsudo module](#gsudomodule) only)
 
 ## Installation
 
-[Scoop](https://scoop.sh) users: 
+- Using [Scoop](https://scoop.sh): `scoop install gsudo`
+- Using [WinGet](https://github.com/microsoft/winget-cli/releases): `winget install gerardog.gsudo`
+- Using [Chocolatey](https://chocolatey.org/install):  `choco install gsudo`
+- Manual Setup: download and run the proper `MSI` installer for you system from the [latest release](https://github.com/gerardog/gsudo/releases/latest).
+- Running this line: [(script)](installgsudo.ps1):
+  ``` PowerShell
+  PowerShell -Command "Set-ExecutionPolicy RemoteSigned -scope Process; [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; iwr -useb https://raw.githubusercontent.com/gerardog/gsudo/master/installgsudo.ps1 | iex"
+  ```
+- Portable: 
+  1. Download `gsudo.portable.zip` from the [latest release](https://github.com/gerardog/gsudo/releases/latest).
+  2. Extract the folder corresponding to your processor architecture (x64, x86, or arm64) from the zip file to a suitable directory on your computer.
+  3. Optionally, add that directory to your system's PATH environment variable if it's not already accessible.
 
-``` batch
-scoop install gsudo
-```
+**Please restart all your console windows** after installing to ensure that the `PATH` environment variable is refreshed.
 
-[Chocolatey](https://chocolatey.org/install) users:
-
-``` batch
-choco install gsudo
-```
-
-Manual installation: (no elevation required)
-
-``` batch
-PowerShell -Command "Set-ExecutionPolicy RemoteSigned -scope Process; iwr -useb https://raw.githubusercontent.com/gerardog/gsudo/master/installgsudo.ps1 | iex"
-```
-
-Note: gsudo is portable. The installation consists of unzipping the latest release and adding `gsudo` to the path. No windows service required.
+Note: `gsudo.exe` is portable. No windows service is required or system change is done, except adding it to the Path.
 
 ## Usage
 
-```gsudo```  Opens an elevated shell in the current console.
+``` powershell
+gsudo [options]                  # Starts your current shell elevated
+gsudo [options] {command} [args] # Runs {command} with elevated permissions
+gsudo cache [on | off | help]    # Starts/Stops a credentials cache session. (less UAC popups)
+gsudo status [--json | filter ]  # Shows current user, cache and console status.
+gsudo !!                         # Re-run last command as admin. (YMMV)
+```
 
-```gsudo [options] {command} [arguments]```
-Executes the specified command with elevated permissions.
+``` powershell
+New Window options:
+ -n | --new            # Starts the command in a new console/window (and returns immediately).
+ -w | --wait           # When in new console, wait for the command to end.
+ --keepShell           # After running a command, keep the elevated shell open.
+ --keepWindow          # After running a command in a new console, ask for keypress before closing the console/window.
 
-Most relevant **`[options]`**:
+Security options:
+ -u | --user {usr}     # Run as the specified user. Asks for password. For local admins shows UAC unless '-i Medium'
+ -i | --integrity {v}  # Specify integrity level: Untrusted, Low, Medium, MediumPlus, High (default), System
+ -s | --system         # Run as Local System account (NT AUTHORITY\SYSTEM).
+ --ti                  # Run as member of NT SERVICE\TrustedInstaller
+ -k                    # Kills all cached credentials. The next time gsudo is run a UAC popup will be appear.
 
-- **`-n | --new`**        Starts the command in a **new** console with elevated rights (and returns immediately).
-- **`-w | --wait`**       Force wait for the process to end (and return the exitcode).
-- **`-s | --system`**     Run As Local System account ("NT AUTHORITY\SYSTEM").
-- **`-i | --integrity {v}`**   Run command with a specific integrity level: `Low`, `Medium`, `MediumPlus`, `High` (default), `System`. For example, use `Low` to launch a restricted process, or use `Medium` from an Admin/Elevated window to run without Admin rights. 
-- **`--copyns `**         Reconnect current connected network shares on the elevated session. Warning! This is verbose, affects the elevated user system-wide (other processes), and can prompt for credentials interactively.
-- **`--debug `**          Debug mode (verbose).
+Shell related options:
+ -d | --direct         # Skips Shell detection. Assume CMD shell or CMD {command}.
+ --loadProfile         # When elevating PowerShell commands, load user profile.
 
-```gsudo config```
-Show current user-settings.
-
-```gsudo config {key} ["value" | --reset]```
-Read, write, or reset a user setting to the default value.
-
-```gsudo status```
-Show status information about current user, security, integrity level or other gsudo relevant data.
+Other options:
+ --loglevel {val}      # Set minimum log level to display: All, Debug, Info, Warning, Error, None
+ --debug               # Enable debug mode.
+ --copyns              # Connect network drives to the elevated user. Warning: Verbose, interactive asks for credentials
+ --copyev              # (deprecated) Copy environment variables to the elevated process. (not needed on default console mode)
+ --chdir {dir}         # Change the current directory to {dir} before running the command.
+```
 
 **Note:** You can use anywhere **the `sudo` alias** created by the installers.
 
 **Examples:**
 
-``` batch
-# elevate the current shell in the current console window (Cmd/PowerShell/Pwsh Core/Yori)
-gsudo
+``` powershell
+gsudo   # elevates the current shell in the current console window (Supports Cmd/PowerShell/Pwsh Core/Yori/Take Command/git-bash/cygwin)
+gsudo -n # launch the current shell elevated in a new console window
+gsudo -n -w powershell ./Do-Something.ps1 # launch in new window and wait for exit
+gsudo notepad %windir%\system32\drivers\etc\hosts # launch windows app
 
-# launch the current shell elevated in a new console window
-gsudo -n
+sudo notepad # sudo alias built-in
 
-# launch in new window and wait for exit
-gsudo -n -w powershell ./Do-Something.ps1
-
-# launch windows app
-gsudo notepad %windir%\system32\drivers\etc\hosts
-# launch windows app and wait for exit
-gsudo -w notepad %windir%\system32\drivers\etc\hosts
-
-# sudo alias built-in with choco/scoop/manual installers: 
-sudo notepad %windir%\system32\drivers\etc\hosts
-
-# Cmd Commands:
-gsudo type MySecretFile.txt
-gsudo md "C:\Program Files\MyApp"
-
-# redirect/pipe input/output/error
+# redirect/pipe input/output/error example
 gsudo dir | findstr /c:"bytes free" > FreeSpace.txt
 
-# Configure Reduced logging
-gsudo config LogLevel "Error"
-# Configure a custom Elevated Prompt
-gsudo config Prompt "$P [elevated]$G "
-# Reset Elevated Prompt config to default value
-gsudo config Prompt --reset
+gsudo config LogLevel "Error"          # Configure Reduced logging
+gsudo config Prompt "$P [elevated]$G " # Configure a custom Elevated Prompt
+gsudo config Prompt --reset            # Reset to default value
+
 # Enable credentials cache (less UAC popups):
 gsudo config CacheMode Auto
 ```
 
 ### Usage from PowerShell / PowerShell Core
 
-`gsudo` detects if it's invoked from PowerShell and allows the following syntax to elevate PS commands: You can pass a string literal with the command that needs to be elevated. [PowerShell Quoting Rules](https://docs.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_quoting_rules) apply. 
-Note that `gsudo` returns a string that can be captured, not powershell objects.
+`gsudo` detects if invoked from PowerShell and elevates PS commands (unless `-d` is used to elevate CMD commands).
 
-`PS C:\> gsudo 'powershell string command'`
+The command to elevate will run in a different process, so it **can't access the parent `$variables` and scope.**
 
-**Examples:**
+To elevate a commands or script block: **Wrap it in {curly braces}**.
+   ``` powershell
+   # Syntax:
+   gsudo { ScriptBlock }
+   gsudo [options] { ScriptBlock } [-args $argument1[..., $argumentN]] ;
 
-``` PowerShell
+   # Examples:
+   gsudo { Write-Output "Hello World" }
 
-# Commands without () or quotes  
-PS C:\> gsudo Remove-Item ProtectedFile.txt
-or
-PS C:\> gsudo 'Remove-Item ProtectedFile.txt'
+   # Pass arguments with -args
+   $MyString = "Hello World"
+   gsudo { Write-Output $args[0] } -args $MyString
 
-# On strings enclosed in single quotation marks ('), escape " with \"
-$hash = gsudo '(Get-FileHash \"C:\My Secret.txt\").Hash'
-# For variable substitutions, use double-quoted strings with single-quotation marks inside
-$hash = gsudo "(Get-FileHash '$file' -Algorithm $algorithm).Hash"
-# or escape " with \""
-$hash = gsudo "(Get-FileHash \""$file\"" -Algorithm $algorithm).Hash"
+   # Output is serialized as PSObjects with properties.
+   $services = gsudo { Get-Service 'WSearch', 'Winmgmt'}
+   Write-Output $services.DisplayName
 
-# Test gsudo success (optional):
-if ($LastExitCode -eq 999 ) {
-    'gsudo failed to elevate!'
-} elseif ($LastExitCode) {
-    'Command failed!'
-} else { 'Success!' }
-```
+   # Inputs too: Example elevated iteration of a list.
+   Get-ChildItem . | gsudo { $Input.CreationTime}
+   ```
+
+Alternative syntaxes:
+<details>
+  <summary>2. Invoke-gsudo wrapper function: (much slower)</summary>
+
+   ``` powershell
+   # Pass values (not variables by reference) by prefixing `$using:`. I.E.
+
+   $MyString = "Hello World"
+   Invoke-Gsudo { Write-Output $using:MyString }
+
+   # Syntax:
+   Invoke-Gsudo [-ScriptBlock] <ScriptBlock>
+                [[-ArgumentList] <Object[]>]
+                [-InputObject <PSObject>]
+                [-LoadProfile | -NoProfile]
+                [-Credential <PSCredential>]
+   ```
+
+    - PowerShell function.
+    - Performs auto serialization of inputs & outputs.
+    - You can prefix variables with the `$using:` scope modifier (like `$using:variableName`) and their serialized value is applied.
+    - Use `-LoadProfile` or `-NoProfile` to override profile loading or not.
+    - Use `-Credential` option for Run As User (same as `-u` but for `Get-Credentials`).
+    - Better forwarding of your current context to the elevated instance (current Location, $ErrorActionPreference)
+</details>
+
+<details>
+  <summary>3. Manual string interpolation. (not recommended) </summary>
+  I don't recommend this approach as it is really hard to do proper escape all special characters.
+
+   ``` PowerShell
+   Usage: gsudo 'string literal'
+
+   # Variable substitutions example:
+   $file='C:\My Secret.txt';
+   $algorithm='md5';
+   $hash = gsudo "(Get-FileHash '$file' -Algorithm $algorithm).Hash"
+   # or
+   $hash = gsudo "(Get-FileHash ""$file"" -Algorithm $algorithm).Hash"
+   ```
+
+   - Accepts a string literal with the command to elevate.
+   - Returns a list of strings.
+</details>
+
+#### PowerShell Module
+
+- <a name="gsudomodule"></a> Optional: Import module `gsudoModule.psd1` into your PowerShell Profile:
+  - Adds syntax auto-complete to gsudo in PowerShell. Plus, it suggests the 3 previous commands, making your workflow smoother than ever!
+  - Enables `gsudo !!` on Powershell, to elevate the last executed command.
+  - Adds Functions:
+    - `Test-IsGsudoCacheAvailable` Returns true if a gsudo cache is active (meaning elevation with no UAC is possible).
+    - `Test-IsProcessElevated`: Returns true if the current process is elevated.
+    - `Test-IsAdminMember`: Returns true if the current user is member of the `Local Administrators` groups, which means it can elevate with.
+
+  ``` Powershell
+  # Add the following line to your $PROFILE
+  Import-Module "gsudoModule"
+
+  # Or run:
+  Write-Output "`nImport-Module `"gsudoModule`"" | Add-Content $PROFILE
+  ```
+
+  - If you haven't already customized your PowerShell prompt (for example by installing Oh-My-Posh), you can easily add a red `#` indicating that the current process is elevated:
+    ![gsudo prompt](docs/static/img/gsudo-powershell-prompt.gif)
+
+  To do so add this line to your profile (after importing `gsudoModule`):
+
+  ``` powershell
+  Set-Alias Prompt gsudoPrompt
+  ```
+---
 
 ### Usage from WSL (Windows Subsystem for Linux)
 
-On WSL, elevation and `root` are different concepts. WSL is a user application,`root` allows full administation of WSL but not the windows system. Use WSL's native `su` or `sudo` to gain `root` access. To get admin priviledge on the Windows box you need to elevate the WSL process. `gsudo.exe` allows that (UAC popup will appear).
+On WSL, elevation and `root` are different concepts. `root` allows full administration of WSL but not the windows system. Use WSL's native `su` or `sudo` to gain `root` access. To get admin privilege on the Windows box you need to elevate the WSL.EXE process. `gsudo` allows that (a UAC popup will appear).
 
-Use `gsudo.exe` or `sudo.exe` alias...(add `.exe`)
+On WSL bash, prepend `gsudo` to elevate **WSL commands** or `gsudo -d` for **CMD commands**.
 
 ``` bash
 # elevate default shell
-PC:~$ gsudo.exe wsl
+PC:~$ gsudo
 
-# run elevated Linux command
-PC:~$ gsudo.exe wsl -e mkdir /mnt/c/Windows/MyFolder
+# run elevated WSL command
+PC:~$ gsudo mkdir /mnt/c/Windows/MyFolder
 
 # run elevated Windows command
-PC:~$ gsudo.exe notepad C:/Windows/System32/drivers/etc/hosts
-PC:~$ gsudo.exe "notepad C:\Windows\System32\drivers\etc\hosts"
-gsudo.exe cmd /c "echo 127.0.0.1 www.MyWeb.com >> %windir%\System32\drivers\etc\hosts"
+PC:~$ gsudo -d notepad C:/Windows/System32/drivers/etc/hosts
+PC:~$ gsudo -d "notepad C:\Windows\System32\drivers\etc\hosts"
 
 # test for gsudo and command success
 retval=$?;
@@ -169,38 +261,41 @@ else
 fi;
 ```
 
+## Configuration
+
+``` powershell
+ gsudo config                          # Show current config settings & values.
+ gsudo config {key} [--global] [value] # Read or write a user setting
+ gsudo config {key} [--global] --reset # Reset config to default value
+ --global                              # Affects all users (overrides user settings)
+```
+
 ## Credentials Cache
 
-By default (since v0.7) `gsudo` shows a UAC popup each time it's called. But it has a feature called `Credentials Cache` that allows several elevations with only one UAC pop-up. The user must opt-in to use this cache.
+The `Credentials Cache`, if enabled and active, allows to elevate several times from a parent process with only one UAC pop-up. After 5 minutes without elevations, the cache session closes automatically (Configurable timeout via `gsudo config CacheDuration`).
 
-It is convenient, but it's safe only if you are not already hosting a virus/malicious process: The cache allows your process to elevate again silently (no-popup), but a malicious process could [inject it's code](https://en.wikipedia.org/wiki/DLL_injection#Approaches_on_Microsoft_Windows) into the allowed process and trick `gsudo` to elevate with no popup.
+While this  very convenient, it's important to understand its potential security risks. Even if gsudo itself is secure, the inherent vulnerability lies in the host process. If your system is already compromised by a malicious process, it can manipulate the permitted process (e.g., Cmd/Powershell) and force an active gsudo cache instance to elevate privileges without triggering a UAC prompt.
 
-Available Cache Modes:
+This risk is the trade-off for using the Credentials Cache. The cache is safe to use as long as you are confident there are no malicious processes running on your system.
 
-The cache mode can be set with **`gsudo config CacheMode auto|explicit|disabled`**
+Here are the `Credentials Cache` Modes:
+- `Explicit:` (default) Every elevation shows a UAC popup, unless a cache session is started manually...
+  - To start or stop a cache session run: `gsudo cache {on | off}`
+  - This is the default mode. (Use `gsudo config CacheMode Explicit` to revert to this value).
+- `Auto:` Similar to unix-sudo. The first elevation shows a UAC popup and **starts a cache session automatically**.
+  - Run `gsudo config CacheMode Auto` to use this mode.
+- `Disabled:` Every elevation shows a UAC popup, and trying to start a cache session will throw an error..
+  - Run `gsudo config CacheMode Disabled` to use this mode.
 
-- Explicit: (default) Every elevation shows a UAC popup, unless a cache session is started with `gsudo cache on`, which shows one UAC popup and allows several elevations until 5 minutes without elevation requests or `gsudo cache off` or `gsudo -k` is called. 
-- Auto: Simil-unix-sudo. The first elevation shows a UAC Popup and starts a cache session automatically.
-- Disabled: Every elevation request shows a UAC popup.
+In any case, you can stop all cache sessions with `gsudo -k`.
 
-An active credentials cache session is just an elevated instance of gsudo that stays running and allows the invoker process to elevate again. No windows service or setup involved.
-
-Use `gsudo cache on/off` to allow/disallow elevation of the current process with no UAC popup.
-Use `gsudo -k` to terminate all cache sessions.
-The cache also ends when the allowed process ends or if no elevations requests are received for 5 minutes (`gsudo config CacheDuration`).
-
-## Demo
-
-(with CacheMode=Auto)
-![gsudo demo](demo.gif)
+[Learn more](https://gerardog.github.io/gsudo/docs/credentials-cache)
 
 ## Known issues
 
-- Under some circumstances the `sudo` alias can misbehave while the `gsudo` command works well. Please file an issue to let me know.
+- The elevated instances do not have access to the network shares connected on the non-elevated space. This is not a `gsudo` issue but how Windows works. Use `--copyNS` to replicate Network Shares into the elevated session, but this is not bi-directional and is interactive (may prompt for user/password).
 
-- The elevated instances do not have access to the network shares connected on the non-elevated space. This is not a `gsudo` issue but how Windows works. Use `--copyNS` to replicate Network Shares into the elevated session, but this is not bi-directional and it's interactive (may prompt for user/password).
-
-- Given the previous item, `gsudo.exe` can be placed on a network share and invoked as `\\server\share\gsudo {command}` but doesn't work if your current folder is a network drive. For example do not map `\\server\share\` to `Z:` and then `Z:\>gsudo do-something`.  
+- `gsudo.exe` can be placed on a network share and invoked as `\\server\share\gsudo {command}` but doesn't work if your **current** folder is a network drive. For example do not map `\\server\share\` to `Z:` and then `Z:\>gsudo do-something`.
 
 - Please report issues in the [Issues](https://github.com/gerardog/gsudo/issues) section.
 
@@ -210,14 +305,28 @@ The cache also ends when the allowed process ends or if no elevations requests a
 
   When I created `gsudo`, there were other `sudo` packages on most Windows popular package managers such as `Chocolatey` and `Scoop`, so I had no other choice to pick another name. `gsudo` installers create an alias for `sudo`, so feel free to use `sudo` on your command line to invoke `gsudo`.
 
-- Why `.Net Framework 4.6`?
+- Which dotnet version is built with?
 
-  Because 4.6 is included in every Windows 10 installation. `.Net Core` requires additional installation steps and provides no substantial benefit since `gsudo` is Windows-specific. (Other platforms can use the standard *nix sudo.)
+  Versions prior to v1.3.0 used .NET 4.6 because it was included in every Windows 10/11 installation.
+
+  From v1.4.0 up to v2.5.1, gsudo has been built using .net7.0 NativeAOT. This approach offers faster load times, reduced memory usage, and allows the tool to run on machines without any .NET runtime installed.
+
+  Starting with v2.6.0, we've migrated to net9.0 due to the end-of-life of net7.0.
 
 - Is `gsudo` a port of `*nix sudo`?
 
   No. `gsudo` reminds of the original sudo regarding user expectations. Many `sudo` features are `*nix` specific and could never have a `Windows` counterpart. Other features (such as `sudoers`) could potentially be implemented but are not at this point.
 
-- Does it work in Windows Vista/7/8?
+- What are the requirements? Does it work in Windows 7/8?
 
-  I've tested Windows 8.1 and it kinda worked. The hardest part is to install `.NET 4.6` there. File an issue with good reasons to spend time backporting to, say, `.NET 3.5`.
+  It works on Win7 SP1 onwards. Some features may only work in Windows 10/11, like elevating as TrustedInstaller.
+
+- How do I return to the previous security level after using gsudo?
+
+  In the same way as you would with `Unix/Linux sudo`: `gsudo` does not alter the current process, instead it launches a new process with different permissions/integrity level. To go back to the previous level, just end the new process. For `Command Prompt` or `PowerShell` just type `exit`.
+
+## Please support gsudo! 💵
+
+- Please give us a star! ⭐
+- Help spread the word by mentioning `gsudo` in social networks!
+- [Sponsor or Donate](https://gerardog.github.io/gsudo/sponsor)

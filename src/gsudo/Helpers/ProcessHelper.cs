@@ -10,14 +10,15 @@ using gsudo.Native;
 
 namespace gsudo.Helpers
 {
-    public static class ProcessHelper
+    internal static class ProcessHelper
     {
-        private static int? _cacheGetCurrentIntegrityLevelCache;
-        private static bool? _cacheIsAdmin;
+        private static string _cacheOwnExeName;
 
         public static string GetOwnExeName()
         {
-            return SymbolicLinkSupport.ResolveSymbolicLink(System.Reflection.Assembly.GetEntryAssembly().Location);
+            if (_cacheOwnExeName != null)
+                return _cacheOwnExeName;
+            return _cacheOwnExeName = SymbolicLinkSupport.ResolveSymbolicLink(System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName);
         }
 
         public static string GetExeName(this Process process)
@@ -28,19 +29,18 @@ namespace gsudo.Helpers
                 exeName = process.ProcessName;
                 exeName = process.MainModule?.FileName ?? exeName;
             }
-            catch {}
+            catch { }
             return exeName;
         }
 
-        public static string GetProcessUser(this Process process)
+        public static WindowsIdentity GetProcessUser(this Process process)
         {
             IntPtr processHandle = IntPtr.Zero;
             try
             {
                 OpenProcessToken(process.Handle, 8, out processHandle);
                 WindowsIdentity wi = new WindowsIdentity(processHandle);
-                string user = wi.Name;
-                return user; //.Contains(@"\") ? user.Substring(user.IndexOf(@"\", StringComparison.OrdinalIgnoreCase) + 1) : user;
+                return wi;
             }
             catch
             {
@@ -53,6 +53,73 @@ namespace gsudo.Helpers
                     CloseHandle(processHandle);
                 }
             }
+        }
+
+        public static Process GetShellProcess(this Process process)
+        {
+            if (!ShellHelper.InvokingShell.In(Shell.Bash, Shell.BusyBox))
+                return GetParentProcessExcludingShim(process);
+
+            // Unable to get a caller pid for the cache.
+            // This is common in MSYS/git-bash/cygwin
+            // Fallback to first process attached to the current console.
+            var pids = ConsoleHelper.GetConsoleAttachedPids();
+            return Process.GetProcessById((int) pids[pids.Length - 1]);
+        }
+
+        public static int GetCacheableRootProcessId(this Process process)
+        {
+            if (ShellHelper.InvokingShell.In(Shell.Bash, Shell.BusyBox))
+            {
+                var parentId = GetParentProcessId(process);
+                if (parentId == 0) 
+                    return process.Id;
+
+                try
+                {
+                    var parentProcess = Process.GetProcessById(parentId);
+                    var parentProcessFileName = System.IO.Path.GetFileNameWithoutExtension(parentProcess.MainModule.FileName) ;
+                    if (parentProcessFileName.In("BASH", "ASH", "SH", "BUSYBOX", "BUSYBOX64"))
+                    {
+                        var grandparentFileName = System.IO.Path.GetFileNameWithoutExtension(GetParentProcess(parentProcess).MainModule.FileName);
+                        if (!grandparentFileName.Equals(parentProcessFileName, StringComparison.OrdinalIgnoreCase)) 
+                        {
+                            return parentId;
+                        }
+                        return GetCacheableRootProcessId(parentProcess);
+                    }
+                }
+                catch
+                { }
+
+                return parentId;
+            }
+
+            int pid = process.Id;
+            Process p = null;
+
+            while (p == null && pid > 0)
+            {
+                pid = GetParentProcessId(pid);
+                try
+                {
+                    p = Process.GetProcessById(pid);
+                }
+                catch
+                { }
+
+                if (p != null)
+                {
+                    string filename = null;
+                    try { filename = p.MainModule.FileName; } catch { }
+
+                    if (filename != null && !IsShim(filename))
+                        break;
+                }
+                p = null;
+            }
+        
+            return pid;
         }
 
         public static Process GetParentProcessExcludingShim(this Process process)
@@ -70,79 +137,67 @@ namespace gsudo.Helpers
             }
         }
 
-        public static int GetParentProcessIdExcludingShim(Process process) 
+        public static int GetParentProcessIdExcludingShim(this Process process)
         {
-            var parentId = GetParentProcessId(process.Id);
+            var parentId = GetParentProcessId(process);
             Process parent;
             try
             {
                 parent = Process.GetProcessById(parentId);
-            }
-            catch 
-            {
-                return parentId;
-            }
+                var filename = parent.MainModule.FileName;
 
-            if (IsShim(parent))
+                if (IsShim(filename))
+                    return GetParentProcessIdExcludingShim(parent);
+            }
+            catch
             {
-                return GetParentProcessId(parentId);
+                // For example: System.ArgumentException: Process with an Id of 18312 is not running.
+                return parentId;
             }
 
             return parentId;
         }
 
+        // This function is special because it can get the parent process of a process that no longer exists.
         public static int GetParentProcessId(int pid)
         {
             IntPtr hProcess = ProcessApi.OpenProcess(ProcessApi.PROCESS_QUERY_INFORMATION, true, (uint)pid);
 
             try
             {
-                if (hProcess == IntPtr.Zero) return 0;
-
-                var pbi = new NtDllApi.PROCESS_BASIC_INFORMATION();
-                int returnLength;
-
-                if (NtDllApi.NativeMethods.NtQueryInformationProcess(hProcess, 0, ref pbi, Marshal.SizeOf(pbi), out returnLength) != 0)
-                    return 0;
-
-                return (int)pbi.InheritedFromUniqueProcessId;
+                return GetParentProcessId(hProcess);
             }
             finally
             {
                 CloseHandle(hProcess);
             }
         }
-        
+
+        public static int GetParentProcessId(this Process process) => GetParentProcessId(process.Handle);
+
+        public static Process GetParentProcess(this Process process) => Process.GetProcessById(GetParentProcessId(process.Handle));
+
+        public static int GetParentProcessId(IntPtr hProcess)
+        {
+            if (hProcess == IntPtr.Zero) return 0;
+
+            var pbi = new NtDllApi.PROCESS_BASIC_INFORMATION();
+            int returnLength;
+
+            if (NtDllApi.NativeMethods.NtQueryInformationProcess(hProcess, 0, ref pbi, Marshal.SizeOf(pbi), out returnLength) != 0)
+                return 0;
+
+            return (int)pbi.InheritedFromUniqueProcessId;
+        }
+
+        /// <summary>
+        /// Gets the PID that will be allowed in the cache.
+        /// </summary>
         internal static int GetCallerPid()
         {
-            var currentProcess= Process.GetCurrentProcess();
-            var parent = currentProcess.GetParentProcessExcludingShim();
-            if (parent == null) return ProcessHelper.GetParentProcessId(currentProcess.Id);
-            return parent.Id;
-        }
-        public static bool IsHighIntegrity()
-        {
-            return ProcessHelper.GetCurrentIntegrityLevel() >= (int)IntegrityLevel.High;
+            return Process.GetCurrentProcess().GetCacheableRootProcessId();
         }
 
-        public static bool IsAdministrator()
-        {
-            if (_cacheIsAdmin.HasValue) return _cacheIsAdmin.Value;
-
-            try
-            {
-                WindowsIdentity identity = WindowsIdentity.GetCurrent();
-                WindowsPrincipal principal = new WindowsPrincipal(identity);
-                _cacheIsAdmin = principal.IsInRole(WindowsBuiltInRole.Administrator);
-                return _cacheIsAdmin.Value;
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-        }
-
-        [Obsolete]
         public static void Terminate(this Process process)
         {
             if (process.HasExited) return;
@@ -172,36 +227,14 @@ namespace gsudo.Helpers
                 SafeWaitHandle = new SafeWaitHandle(processHandle, ownsHandle: false)
             };
 
+        public static SafeProcessHandle GetSafeProcessHandle(this Process p) => new SafeProcessHandle(p.Handle, true);
+
         public static AutoResetEvent GetProcessWaitHandle(this SafeProcessHandle processHandle) =>
             new AutoResetEvent(false)
             {
                 SafeWaitHandle = new SafeWaitHandle(processHandle.DangerousGetHandle(), ownsHandle: false)
             };
 
-        /// <summary>
-        /// The function gets the integrity level of the current process.
-        /// </summary>
-        /// <returns>
-        /// Returns the integrity level of the current process. It is usually one of
-        /// these values:
-        ///
-        ///    SECURITY_MANDATORY_UNTRUSTED_RID - means untrusted level
-        ///    SECURITY_MANDATORY_LOW_RID - means low integrity level.
-        ///    SECURITY_MANDATORY_MEDIUM_RID - means medium integrity level.
-        ///    SECURITY_MANDATORY_HIGH_RID - means high integrity level.
-        ///    SECURITY_MANDATORY_SYSTEM_RID - means system integrity level.
-        ///
-        /// </returns>
-        /// <exception cref="System.ComponentModel.Win32Exception">
-        /// When any native Windows API call fails, the function throws a Win32Exception
-        /// with the last error code.
-        /// </exception>
-        static internal int GetCurrentIntegrityLevel()
-        {
-            if (_cacheGetCurrentIntegrityLevelCache.HasValue) return _cacheGetCurrentIntegrityLevelCache.Value;
-
-            return GetProcessIntegrityLevel(ProcessApi.GetCurrentProcess());
-        }
 
         static internal int GetProcessIntegrityLevel(IntPtr processHandle)
         {
@@ -299,30 +332,27 @@ namespace gsudo.Helpers
                 }
             }
 
-            return (_cacheGetCurrentIntegrityLevelCache = IL).Value;
+            return IL;
         }
 
         /// <summary>
         /// Naive Shim Detection.
         /// </summary>
-        /// <param name="parent"></param>
+        /// <param name="process"></param>
         /// <returns></returns>
-        public static bool IsShim(Process parent)
+        private static bool IsShim(string fileName)
         {
             try
             {
-                var fileName = parent.MainModule.FileName;
-
-                if (fileName.NotIn(ProcessHelper.GetOwnExeName())
-                    && fileName.In("sudo.exe", "gsudo.exe"))
-                {
+                if (!fileName.Equals(ProcessHelper.GetOwnExeName(), StringComparison.OrdinalIgnoreCase)
+                    && (fileName.EndsWith("\\SUDO.EXE", StringComparison.OrdinalIgnoreCase) ||
+                        fileName.EndsWith("\\GSUDO.EXE", StringComparison.OrdinalIgnoreCase)
+                        ))
                     return true;
-                }
             }
             catch { } // fails to get parent.MainModule if our parent process is elevated and we are not.
 
             return false;
         }
-
     }
 }

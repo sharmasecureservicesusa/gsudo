@@ -2,170 +2,137 @@
 using gsudo.Native;
 using gsudo.ProcessRenderers;
 using gsudo.Rpc;
+using gsudo.Tokens;
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Linq;
-using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Text;
 using System.Threading.Tasks;
-using gsudo.Enums;
 
 namespace gsudo.Commands
 {
     public class RunCommand : ICommand
     {
-        public IEnumerable<string> CommandToRun { get; set; }
-        private string GetArguments() => GetArgumentsString(CommandToRun, 1);
+        public IList<string> UserCommand { get; private set; }
+        CommandToRunBuilder commandBuilder;
+
+        public RunCommand(IList<string> commandToRun)
+        {
+            UserCommand = commandToRun;
+            commandBuilder = new CommandToRunBuilder(commandToRun);
+        }
 
         public async Task<int> Execute()
         {
-            int? exitCode;
-            bool isRunningAsDesiredUser = IsRunningAsDesiredUser();
-            bool isElevationRequired = IsElevationRequired();
-            bool isShellElevation = !CommandToRun.Any(); // are we auto elevating the current shell?
-
-            if (isElevationRequired & ProcessHelper.GetCurrentIntegrityLevel() < (int)IntegrityLevel.Medium)
-                throw new ApplicationException("Sorry, gsudo doesn't allow to elevate from low integrity level."); // This message is not a security feature, but a nicer error message. It would have failed anyway since the named pipe's ACL restricts it.
-
-            CommandToRun = ArgumentsHelper.AugmentCommand(CommandToRun.ToArray());
-            bool isWindowsApp = ProcessFactory.IsWindowsApp(CommandToRun.FirstOrDefault());
-
-            var elevationMode = GetElevationMode(isWindowsApp);
-
-            if (!isRunningAsDesiredUser)
-                CommandToRun = AddCopyEnvironment(CommandToRun, elevationMode);
-
-            var exeName = CommandToRun.FirstOrDefault();
-
-            var elevationRequest = new ElevationRequest()
+            if (InputArguments.IntegrityLevel == IntegrityLevel.System && !InputArguments.RunAsSystem)
             {
-                FileName = exeName,
-                Arguments = GetArguments(),
-                StartFolder = Environment.CurrentDirectory,
-                NewWindow = InputArguments.NewWindow,
-                Wait = (!isWindowsApp && !InputArguments.NewWindow) || InputArguments.Wait,
-                Mode = elevationMode,
-                ConsoleProcessId = Process.GetCurrentProcess().Id,
-                IntegrityLevel = InputArguments.GetIntegrityLevel(),
-            };
-
-            if (isElevationRequired && Settings.SecurityEnforceUacIsolation)
-                AdjustUacIsolationRequest(elevationRequest, isShellElevation);
-
-            SetRequestPrompt(elevationRequest);
-
-            Logger.Instance.Log($"Command to run: {elevationRequest.FileName} {elevationRequest.Arguments}", LogLevel.Debug);
-
-            if (elevationRequest.Mode == ElevationRequest.ConsoleMode.VT)
-            {
-                elevationRequest.ConsoleWidth = Console.WindowWidth;
-                elevationRequest.ConsoleHeight = Console.WindowHeight;
+                Logger.Instance.Log($"Elevating as System because of IntegrityLevel=System parameter.", LogLevel.Warning);
+                InputArguments.RunAsSystem = true;
             }
 
-            if (isRunningAsDesiredUser && isShellElevation && !InputArguments.NewWindow)
-            {
-                Logger.Instance.Log("Already running as the specified user/permission-level (and no command specified). Exiting...", LogLevel.Error);
-                return Constants.GSUDO_ERROR_EXITCODE;
-            } 
-            
-            if (isRunningAsDesiredUser || !isElevationRequired) // already elevated or running as correct user. No service needed.
-            {
-                return RunWithoutService(exeName, GetArguments(), elevationRequest);
-            }
-
-            if (Settings.CacheMode.Value.In(CacheMode.Disabled) ||
-                Math.Abs(Settings.CacheDuration.Value.TotalSeconds) < 1 ||
-                (InputArguments.KillCache && !IsServiceAvailable()))
-            {
-                exitCode = await RunUsingSingleUseElevation(elevationRequest).ConfigureAwait(false);
-            }
-            else if (Settings.CacheMode.Value.In(CacheMode.Auto)
-                || elevationRequest.Mode != ElevationRequest.ConsoleMode.TokenSwitch)
-            {
-                exitCode = await RunUsingElevatedService(elevationRequest).ConfigureAwait(false);
-            }
-            else if (Settings.CacheMode.Value == CacheMode.Explicit && IsServiceAvailable())
-            {
-                exitCode = await RunUsingElevatedService(elevationRequest).ConfigureAwait(false);
-            }
-            else
-            {
-                exitCode = await RunUsingSingleUseElevation(elevationRequest).ConfigureAwait(false);
-            }
-
-            if (exitCode.HasValue && exitCode.Value != Constants.GSUDO_ERROR_EXITCODE)
-            {
-                Logger.Instance.Log($"Process exited with code {exitCode}", LogLevel.Debug);
-            }
-
-            return exitCode ?? 0;
-        }
-
-        private bool IsServiceAvailable()
-        {
-            return NamedPipeClient.IsServiceAvailable();
-        }
-
-        /// <summary>
-        /// Single elevation mode means no service is kept running. Also the command line shown in UAC is a little bit more explicit.
-        /// </summary>
-        /// <param name="elevationRequest"></param>
-        /// <returns></returns>
-        private async Task<int> RunUsingSingleUseElevation(ElevationRequest elevationRequest)
-        {
-            Logger.Instance.Log($"Using Console mode {ElevationRequest.ConsoleMode.TokenSwitch}", LogLevel.Debug);
-            TokenSwitchRenderer renderer = null;
-
+            string originalWindowTitle = Console.Title;
             try
             {
-                renderer = new TokenSwitchRenderer(null, elevationRequest);
-            }
-            catch (Exception ex)
-            {
-                Logger.Instance.Log($"TokenSwitchRenderer mode failed with {ex.ToString()}. Fallback to Attached Mode", LogLevel.Debug);
-                elevationRequest.Mode = ElevationRequest.ConsoleMode.Attached; // fallback to attached mode.
-                return await RunUsingElevatedService(elevationRequest).ConfigureAwait(false);
-            }
+                bool isRunningAsDesiredUser = IsRunningAsDesiredUser();
+                bool isElevationRequired = IsElevationRequired();
+                bool isShellElevation = !UserCommand.Any(); // are we auto elevating the current shell?
 
-            if (StartSingleUseElevatedService(elevationRequest.TargetProcessId))
-                return await renderer.GetResult().ConfigureAwait(false);
-            else
+                if (isElevationRequired & SecurityHelper.GetCurrentIntegrityLevel() < (int)IntegrityLevel.Medium)
+                    throw new ApplicationException("Sorry, gsudo doesn't allow to elevate from low integrity level."); // This message is not a security feature, but a nicer error message. It would have failed anyway since the named pipe's ACL restricts it.
+
+                if (isRunningAsDesiredUser && isShellElevation && !InputArguments.NewWindow && !InputArguments.Direct && InputArguments.StartingDirectory == null)
+                    throw new ApplicationException("Already running as the specified user/permission-level (and no command specified). Exiting...");
+
+                var elevationMode = GetElevationMode();
+
+                if (!isRunningAsDesiredUser)
+                    commandBuilder.AddCopyEnvironment(elevationMode);
+
+                commandBuilder.Build();
+
+                int consoleHeight, consoleWidth;
+                ConsoleHelper.GetConsoleInfo(out consoleWidth, out consoleHeight, out _, out _);
+
+                var elevationRequest = new ElevationRequest()
+                {
+                    FileName = commandBuilder.GetExeName(),
+                    Arguments = commandBuilder.GetArgumentsAsString(),
+                    StartFolder = InputArguments.StartingDirectory ?? Environment.CurrentDirectory,
+                    NewWindow = InputArguments.NewWindow,
+                    Wait = (!commandBuilder.IsWindowsApp && !InputArguments.NewWindow) || InputArguments.Wait,
+                    Mode = elevationMode,
+                    ConsoleProcessId = Process.GetCurrentProcess().Id,
+                    IntegrityLevel = InputArguments.GetIntegrityLevel(),
+                    ConsoleWidth = consoleWidth,
+                    ConsoleHeight = consoleHeight,
+                    IsInputRedirected = Console.IsInputRedirected
+                };
+
+                if (isElevationRequired && (Settings.SecurityEnforceUacIsolation || InputArguments.DisableInput))
+                    AdjustUacIsolationRequest(elevationRequest, isShellElevation);
+
+                SetRequestPrompt(elevationRequest);
+
+                Logger.Instance.Log($"Command to run: {elevationRequest.FileName} {elevationRequest.Arguments}", LogLevel.Debug);
+
+                if (isRunningAsDesiredUser || !isElevationRequired) // already elevated or running as correct user. No service needed.
+                {
+                    return RunWithoutService(elevationRequest);
+                }
+
+                return await RunUsingService(elevationRequest).ConfigureAwait(false);
+            }
+            finally
             {
-                renderer.TerminateProcess();
-                return Constants.GSUDO_ERROR_EXITCODE;
+                try 
+                { 
+                    Console.Title = originalWindowTitle; 
+                } 
+                catch 
+                { }
             }
         }
 
         private static void SetRequestPrompt(ElevationRequest elevationRequest)
         {
-            if ((int)InputArguments.GetIntegrityLevel() < (int)IntegrityLevel.High)
-                elevationRequest.Prompt = Environment.GetEnvironmentVariable("PROMPT", EnvironmentVariableTarget.User) ?? Environment.GetEnvironmentVariable("PROMPT", EnvironmentVariableTarget.Machine) ?? "$P$G";
-            else if (elevationRequest.Mode != ElevationRequest.ConsoleMode.Piped || InputArguments.NewWindow)
+            if (elevationRequest.Mode != ElevationRequest.ConsoleMode.Piped || InputArguments.NewWindow)
                 elevationRequest.Prompt = Settings.Prompt;
             else
                 elevationRequest.Prompt = Settings.PipedPrompt;
         }
 
-        /// Starts a cache session
-        private async Task<int> RunUsingElevatedService(ElevationRequest elevationRequest)
+        // Starts a cache session
+        private async Task<int> RunUsingService(ElevationRequest elevationRequest)
         {
             Logger.Instance.Log($"Using Console mode {elevationRequest.Mode}", LogLevel.Debug);
-
-            var cmd = CommandToRun.FirstOrDefault();
 
             Rpc.Connection connection = null;
             try
             {
-                connection = await ConnectStartElevatedService().ConfigureAwait(false);
+                var callingPid = ProcessHelper.GetCallerPid();
+                Logger.Instance.Log($"Caller PID: {callingPid}", LogLevel.Debug);
 
+                var serviceLocation = await ServiceHelper.FindAnyServiceFast().ConfigureAwait(false);
+                if (serviceLocation == null)
+                {
+                    var serviceHandle = ServiceHelper.StartService(callingPid, singleUse: InputArguments.KillCache);
+                    serviceLocation = await ServiceHelper.WaitForNewService(callingPid).ConfigureAwait(false);
+                }
+
+                if (serviceLocation==null)
+                    throw new ApplicationException("Unable to connect to the elevated service.");
+
+                if (!InputArguments.IntegrityLevel.HasValue)
+                {
+                    // This is the edge case where user does `gsudo -u SomeOne` and we dont know if SomeOne can elevate or not.
+                    elevationRequest.IntegrityLevel = serviceLocation.IsHighIntegrity ? IntegrityLevel.High : IntegrityLevel.Medium;
+                }
+
+                connection = await ServiceHelper.Connect(serviceLocation).ConfigureAwait(false);
                 if (connection == null) // service is not running or listening.
                 {
-                    Logger.Instance.Log("Unable to connect to the elevated service.", LogLevel.Error);
-                    return Constants.GSUDO_ERROR_EXITCODE;
+                    throw new ApplicationException("Unable to connect to the elevated service.");
                 }
 
                 var renderer = GetRenderer(connection, elevationRequest);
@@ -173,6 +140,7 @@ namespace gsudo.Commands
                 ConnectionKeepAliveThread.Start(connection);
 
                 var exitCode = await renderer.Start().ConfigureAwait(false);
+                Logger.Instance.Log($"Process exited with code {exitCode}", LogLevel.Debug);
 
                 return exitCode;
             }
@@ -182,64 +150,25 @@ namespace gsudo.Commands
             }
         }
 
-        private async Task<Connection> ConnectStartElevatedService()
+        private static int RunWithoutService(ElevationRequest elevationRequest)
         {
-            var callingPid = ProcessHelper.GetCallerPid();
-
-            Logger.Instance.Log($"Caller PID: {callingPid}", LogLevel.Debug);
-
-            if (InputArguments.IntegrityLevel.HasValue && InputArguments.IntegrityLevel.Value == IntegrityLevel.System && !InputArguments.RunAsSystem)
-            {
-                Logger.Instance.Log($"Elevating as System because of IntegrityLevel=System parameter.", LogLevel.Warning);
-                InputArguments.RunAsSystem = true;
-            }
-
-            IRpcClient rpcClient = GetClient();
-
-            Connection connection = null;
-            try
-            {
-                connection = await rpcClient.Connect(null, true).ConfigureAwait(false);
-            }
-            catch (System.IO.IOException) { }
-            catch (TimeoutException) { }
-            catch (Exception ex)
-            {
-                Logger.Instance.Log(ex.ToString(), LogLevel.Warning);
-            }
-
-            if (connection == null) // service is not running or listening.
-            {
-                if (!StartElevatedService(callingPid, cacheDuration: null))
-                    return null;
-
-                connection = await rpcClient.Connect(callingPid, false).ConfigureAwait(false);
-            }
-            return connection;
-        }
-
-        private static int RunWithoutService(string exeName, string args, ElevationRequest elevationRequest)
-        {
-            Logger.Instance.Log("Already running as the specified user/permission-level. Running in-process...", LogLevel.Debug);
-            var sameIntegrity = (int)InputArguments.GetIntegrityLevel() == ProcessHelper.GetCurrentIntegrityLevel();
+            var sameIntegrity = (int)InputArguments.GetIntegrityLevel() == SecurityHelper.GetCurrentIntegrityLevel();
             // No need to escalate. Run in-process
+            Native.ConsoleApi.SetConsoleCtrlHandler(ConsoleHelper.IgnoreConsoleCancelKeyPress, true);
 
-            if (!string.IsNullOrEmpty(elevationRequest.Prompt))
-            {
-                Environment.SetEnvironmentVariable("PROMPT", Environment.ExpandEnvironmentVariables(elevationRequest.Prompt));
-            }
+            ConsoleHelper.SetPrompt(elevationRequest);
 
             if (sameIntegrity)
             {
                 if (elevationRequest.NewWindow)
                 {
-                    using (var process = ProcessFactory.StartDetached(exeName, args, Environment.CurrentDirectory, false))
+                    using (var process = ProcessFactory.StartDetached(elevationRequest.FileName, elevationRequest.Arguments, Environment.CurrentDirectory, false))
                     {
                         if (elevationRequest.Wait)
                         {
                             process.WaitForExit();
                             var exitCode = process.ExitCode;
-                            Logger.Instance.Log($"Process exited with code {exitCode}", exitCode == 0 ? LogLevel.Debug : LogLevel.Info);
+                            Logger.Instance.Log($"Process exited with code {exitCode}", LogLevel.Debug);
                             return exitCode;
                         }
                         return 0;
@@ -247,18 +176,21 @@ namespace gsudo.Commands
                 }
                 else
                 {
-                    using (Process process = ProcessFactory.StartAttached(exeName, args))
+                    using (Process process = ProcessFactory.StartAttached(elevationRequest.FileName, elevationRequest.Arguments))
                     {
                         process.WaitForExit();
                         var exitCode = process.ExitCode;
-                        Logger.Instance.Log($"Process exited with code {exitCode}", exitCode == 0 ? LogLevel.Debug : LogLevel.Info);
+                        Logger.Instance.Log($"Process exited with code {exitCode}", LogLevel.Debug);
                         return exitCode;
                     }
                 }
             }
             else // lower integrity
             {
-                var p = ProcessFactory.StartAttachedWithIntegrity(InputArguments.GetIntegrityLevel(), exeName, args, elevationRequest.StartFolder, InputArguments.NewWindow, !InputArguments.NewWindow);
+                if (elevationRequest.IntegrityLevel < IntegrityLevel.High && !elevationRequest.NewWindow)
+                    RemoveAdminPrefixFromConsoleTitle();
+
+                var p = ProcessFactory.StartAttachedWithIntegrity(InputArguments.GetIntegrityLevel(), elevationRequest.FileName, elevationRequest.Arguments, elevationRequest.StartFolder, InputArguments.NewWindow, !InputArguments.NewWindow);
                 if (p == null || p.IsInvalid)
                     return Constants.GSUDO_ERROR_EXITCODE;
 
@@ -266,7 +198,7 @@ namespace gsudo.Commands
                 {
                     ProcessHelper.GetProcessWaitHandle(p.DangerousGetHandle()).WaitOne();
                     ProcessApi.GetExitCodeProcess(p, out var exitCode);
-                    Logger.Instance.Log($"Process exited with code {exitCode}", exitCode == 0 ? LogLevel.Debug : LogLevel.Info);
+                    Logger.Instance.Log($"Process exited with code {exitCode}", LogLevel.Debug);
                     return exitCode;
                 }
 
@@ -277,7 +209,7 @@ namespace gsudo.Commands
         // Enforce SecurityEnforceUacIsolation
         private void AdjustUacIsolationRequest(ElevationRequest elevationRequest, bool isShellElevation)
         {
-            if ((int)(InputArguments.GetIntegrityLevel()) >= ProcessHelper.GetCurrentIntegrityLevel())
+            if ((int)(InputArguments.GetIntegrityLevel()) >= SecurityHelper.GetCurrentIntegrityLevel())
             {
                 if (!elevationRequest.NewWindow)
                 {
@@ -291,110 +223,28 @@ namespace gsudo.Commands
                     }
                     else
                     {
-                        // force raw mode (that disables user input with SecurityEnforceUacIsolation)
-                        elevationRequest.Mode = ElevationRequest.ConsoleMode.Piped;
-                        Logger.Instance.Log("User Input disabled because of SecurityEnforceUacIsolation. Press Ctrl-C three times to abort. Or use -n argument to elevate in new window.", LogLevel.Warning);
+                        // Disables user input with SecurityEnforceUacIsolation
+                        elevationRequest.DisableInput = true;
                     }
                 }
             }
         }
 
-        internal static bool StartElevatedService(int? allowedPid, TimeSpan? cacheDuration)
+        internal static bool IsRunningAsDesiredUser(bool allowHigherIntegrity = false)
         {
-            var callingSid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-            var callingPid = allowedPid ?? ProcessHelper.GetCallerPid();
-
-            Logger.Instance.Log($"Caller SID: {callingSid}", LogLevel.Debug);
-
-            var @params = InputArguments.Debug ? "--debug " : string.Empty;
-//            if (InputArguments.IntegrityLevel.HasValue) @params += $"-i {InputArguments.IntegrityLevel.Value} ";
-//            if (InputArguments.RunAsSystem) @params += "-s ";
-            if (!cacheDuration.HasValue) cacheDuration = Settings.CacheDuration;
-
-            bool isAdmin = ProcessHelper.IsHighIntegrity();
-
-            string commandLine = $"{@params}gsudoservice {callingPid} {callingSid} {Settings.LogLevel} {Settings.TimeSpanWithInfiniteToString(cacheDuration.Value)}";
-
-            bool success = false;
-
-            try
-            {
-                string ownExe = ProcessHelper.GetOwnExeName();
-                if (InputArguments.RunAsSystem && isAdmin)
-                {
-                    success = null != ProcessFactory.StartAsSystem(ownExe, commandLine, Environment.CurrentDirectory, !InputArguments.Debug);
-                }
-                else
-                {
-                    success = null != ProcessFactory.StartElevatedDetached(ownExe, commandLine, !InputArguments.Debug);
-                }
-            }
-            catch (System.ComponentModel.Win32Exception ex)
-            {
-                Logger.Instance.Log(ex.Message, LogLevel.Error);
+            if (InputArguments.TrustedInstaller && !WindowsIdentity.GetCurrent().Claims.Any(c => c.Value == Constants.TI_SID))
                 return false;
-            }
 
-            if (!success)
-            {
-                Logger.Instance.Log("Failed to start elevated instance.", LogLevel.Error);
-                return false;
-            }
-
-            Logger.Instance.Log("Elevated instance started.", LogLevel.Debug);
-            return true;
-        }
-
-        internal static bool StartSingleUseElevatedService(int callingPid)
-        {
-            var @params = string.Empty;
-
-            if (InputArguments.Debug) @params = "--debug ";
-            if (InputArguments.IntegrityLevel.HasValue) @params += $"-i {InputArguments.IntegrityLevel.Value} ";
-            if (InputArguments.RunAsSystem) @params += "-s ";
-
-            bool isAdmin = ProcessHelper.IsHighIntegrity();
-            string ownExe = ProcessHelper.GetOwnExeName();
-
-            string commandLine;
-            commandLine = $"{@params}gsudoelevate --pid {callingPid}";
-
-            Process p;
-
-            try
-            {
-                p = ProcessFactory.StartElevatedDetached(ownExe, commandLine, !InputArguments.Debug);
-            }
-            catch (System.ComponentModel.Win32Exception ex)
-            {
-                Logger.Instance.Log(ex.Message, LogLevel.Error);
-                return false;
-            }
-
-            if (p == null)
-            {
-                Logger.Instance.Log("Failed to start elevated instance.", LogLevel.Error);
-                return false;
-            }
-
-            Logger.Instance.Log("Elevated instance started.", LogLevel.Debug);
-
-            p.WaitForExit();
-
-            if (p.ExitCode == 0)
-            {
-                return true;
-            }
-
-            return false;
-        }
-
-        private static bool IsRunningAsDesiredUser()
-        {
             if (InputArguments.RunAsSystem && !WindowsIdentity.GetCurrent().IsSystem)
                 return false;
 
-            if ((int)InputArguments.GetIntegrityLevel() != ProcessHelper.GetCurrentIntegrityLevel())
+            if ((int)InputArguments.GetIntegrityLevel() != SecurityHelper.GetCurrentIntegrityLevel() && !allowHigherIntegrity)
+                return false;
+
+            if ((int)InputArguments.GetIntegrityLevel() > SecurityHelper.GetCurrentIntegrityLevel())
+                return false;
+
+            if (InputArguments.UserName != null && InputArguments.UserName != WindowsIdentity.GetCurrent().Name)
                 return false;
 
             return true;
@@ -402,6 +252,9 @@ namespace gsudo.Commands
 
         private static bool IsElevationRequired()
         {
+            if (InputArguments.TrustedInstaller && !WindowsIdentity.GetCurrent().Claims.Any(c => c.Value == Constants.TI_SID))
+                return true;
+
             if (InputArguments.RunAsSystem && !WindowsIdentity.GetCurrent().IsSystem)
                 return true;
 
@@ -410,7 +263,10 @@ namespace gsudo.Commands
             if (integrityLevel == IntegrityLevel.MediumRestricted)
                 return true;
 
-            return (int)integrityLevel > ProcessHelper.GetCurrentIntegrityLevel();
+            if (InputArguments.UserName != null)
+                return true;
+
+            return (int)integrityLevel > SecurityHelper.GetCurrentIntegrityLevel();
         }
 
         /// <summary>
@@ -418,24 +274,52 @@ namespace gsudo.Commands
         /// or enhanced, colorfull VT mode with nice TAB auto-complete.
         /// </summary>
         /// <returns></returns>
-        private static ElevationRequest.ConsoleMode GetElevationMode(bool isWindowsApp)
+        private static ElevationRequest.ConsoleMode GetElevationMode()
         {
-            if (Settings.ForceAttachedConsole)
-                return ElevationRequest.ConsoleMode.Attached;
-
             if (Settings.ForcePipedConsole)
                 return ElevationRequest.ConsoleMode.Piped;
 
-            if (Settings.ForceVTConsole)
+            // When running as other user => 
+            bool runningAsOtherUser = InputArguments.UserName != null && // Elevating as someone else, we don't want to user caller profile and just switch tokens, We want to use target user profile.
+                                      !SecurityHelper.IsAdministrator(); // And if caller is not elevated => attach mode works.
+
+            bool runningAsOtherUserButElevated = InputArguments.UserName != null &&
+                                                 SecurityHelper.IsAdministrator(); // => If caller is elevated, attach mode fails if target user is not elevated, so go with VT/piped modes.
+
+            if (Settings.ForceVTConsole || runningAsOtherUserButElevated)
+            {
+                if (Console.IsErrorRedirected && Console.IsOutputRedirected)
+                {
+                    // VT mode (i.e. Windows Pseudoconsole) arguably is not a good fit
+                    // for redirection/capturing: output contains VT codes, which means:
+                    // cursor positioning, colors, etc.
+
+                    // Nonetheless I will allow redirection of one of Err/Out, for now.
+                    // (not if both are redirected it breaks badly because there are two
+                    // streams trying to use one single console.)
+
+                    return ElevationRequest.ConsoleMode.Piped;
+                }
+
                 return ElevationRequest.ConsoleMode.VT;
+            }
+
+            if (Settings.ForceAttachedConsole || runningAsOtherUser)
+            {
+                if (Console.IsErrorRedirected
+                    || Console.IsInputRedirected
+                    || Console.IsOutputRedirected)
+                {
+                    // Attached mode doesnt supports redirection.
+                    return ElevationRequest.ConsoleMode.Piped; 
+                }
+                if (InputArguments.TrustedInstaller)
+                    return ElevationRequest.ConsoleMode.VT; // workaround for #173
+
+                return ElevationRequest.ConsoleMode.Attached;
+            }
 
             return ElevationRequest.ConsoleMode.TokenSwitch;
-        }
-
-        private IRpcClient GetClient()
-        {
-            // future Tcp implementations should be plugged here.
-            return new NamedPipeClient();
         }
 
         private static IProcessRenderer GetRenderer(Connection connection, ElevationRequest elevationRequest)
@@ -461,77 +345,12 @@ namespace gsudo.Commands
                 return new VTClientRenderer(connection, elevationRequest);
         }
 
-        private static string GetArgumentsString(IEnumerable<string> args, int v)
+        private static void RemoveAdminPrefixFromConsoleTitle()
         {
-            if (args == null) return null;
-            if (args.Count() <= v) return string.Empty;
-            return string.Join(" ", args.Skip(v).ToArray());
-        }
-
-        /// <summary>
-        /// Copy environment variables and network shares to the destination user context
-        /// </summary>
-        /// <remarks>CopyNetworkShares is *the best I could do*. Too much verbose, asks for passwords, etc. Far from ideal.</remarks>
-        /// <returns>a modified args list</returns>
-        internal IEnumerable<string> AddCopyEnvironment(IEnumerable<string> args, ElevationRequest.ConsoleMode mode)
-        {
-            if (Settings.CopyEnvironmentVariables || Settings.CopyNetworkShares)
-            {
-                var silent = InputArguments.Debug ? string.Empty : "@";
-                var sb = new StringBuilder();
-                if (Settings.CopyEnvironmentVariables && mode != ElevationRequest.ConsoleMode.TokenSwitch) // TokenSwitch already uses the current env block.
-                {
-                    foreach (DictionaryEntry envVar in Environment.GetEnvironmentVariables())
-                    {
-                        if (envVar.Key.ToString().In("prompt"))
-                            continue;
-
-                        sb.AppendLine($"{silent}SET {envVar.Key}={envVar.Value}");
-                    }
-                }
-                if (Settings.CopyNetworkShares)
-                {
-                    foreach (DriveInfo drive in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Network && d.Name.Length == 3))
-                    {
-                        var tmpSb = new StringBuilder(2048);
-                        var size = tmpSb.Capacity;
-
-                        var error = FileApi.WNetGetConnection(drive.Name.Substring(0, 2), tmpSb, ref size);
-                        if (error == 0)
-                        {
-                            sb.AppendLine($"{silent}ECHO Connecting {drive.Name.Substring(0, 2)} to {tmpSb.ToString()} 1>&2");
-                            sb.AppendLine($"{silent}NET USE /D {drive.Name.Substring(0, 2)} >NUL 2>NUL");
-                            sb.AppendLine($"{silent}NET USE {drive.Name.Substring(0, 2)} {tmpSb.ToString()} 1>&2");
-                        }
-                    }
-                }
-
-                string tempFolder = Path.Combine(
-                    Environment.GetEnvironmentVariable("temp", EnvironmentVariableTarget.Machine), // use machine temp to ensure elevated user has access to temp folder
-                    nameof(gsudo));
-
-                var dirSec = new DirectorySecurity();
-                dirSec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
-                Directory.CreateDirectory(tempFolder, dirSec);
-
-                string tempBatName = Path.Combine(
-                    tempFolder,
-                    $"{Guid.NewGuid()}.bat");
-
-                File.WriteAllText(tempBatName, sb.ToString());
-
-                System.Security.AccessControl.FileSecurity fSecurity = new System.Security.AccessControl.FileSecurity();
-                fSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null), System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-                File.SetAccessControl(tempBatName, fSecurity);
-
-                return new string[] {
-                    Environment.GetEnvironmentVariable("COMSPEC"),
-                    "/c" ,
-                    $"\"{tempBatName} & del /q {tempBatName} & {string.Join(" ",args)}\""
-                };
-            }
-            return args;
-        }
-
+            var title = Console.Title;
+            var colonPos = title.IndexOf(":", StringComparison.InvariantCulture);
+            if (colonPos > 1) // no accidental modifying of "C:\..."
+                Console.Title = title.Substring(colonPos+1).TrimStart();
+        }          
     }
 }
